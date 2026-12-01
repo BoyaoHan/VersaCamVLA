@@ -4,7 +4,7 @@ VersaCamVLA combines calibrated RGB views into compact scene tokens, helping a r
 counts and unseen viewpoints.
 
 [Paper](https://arxiv.org/abs/2610.12451) | [Project page](https://boyaohan.github.io/VersaCamVLA.github.io/) |
-[Dataset](https://huggingface.co/datasets/BoyaoHan/VersaCamVLA)
+[Dataset](https://huggingface.co/datasets/BoyaoHan/VersaCamVLA) | [Checkpoints](https://huggingface.co/BoyaoHan/VersaCamVLA)
 
 Real-robot demonstrations at 4× speed. Visit the project page for more demos.
 
@@ -162,7 +162,22 @@ bash policy/versacam/eval.sh open_laptop aloha_demo_clean head_camera,front_came
 
 ## Checkpoints
 
-Stage I and Stage II checkpoints will be released soon.
+The RoboTwin checkpoints are on [Hugging Face](https://huggingface.co/BoyaoHan/VersaCamVLA) under the CC BY-NC-SA 4.0
+license:
+
+| Path | Contents |
+| --- | --- |
+| `RoboTwin/stage1_lvsm/ckpt_0000000000015000.pt` | Stage I LVSM after 15,000 updates; copy it to `openpi/assets/pi05_robotwin_lvsm/lvsm/` to train Stage II |
+| `RoboTwin/pi05_robotwin_lvsm/` | Stage II JAX policy after 30,000 steps, used for the results above |
+
+To evaluate the released policy:
+
+```bash
+huggingface-cli download BoyaoHan/VersaCamVLA --include "RoboTwin/pi05_robotwin_lvsm/*" --local-dir checkpoints/hf
+cd Benchmark/RoboTwin
+CKPT_DIR=$PWD/../../checkpoints/hf/RoboTwin/pi05_robotwin_lvsm \
+    bash policy/versacam/eval_parallel.sh 6 head_camera,front_camera
+```
 
 ## License
 
