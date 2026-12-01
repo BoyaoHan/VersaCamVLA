@@ -1,7 +1,8 @@
 #!/bin/bash
 # Concurrent VersaCamVLA eval on RoboTwin. One openpi server per GPU; each GPU takes the next task from a
 # shared queue and runs WORKERS rollout processes on it. A task's workers split its official seeds
-# (script/seed_pool.py), so each task scores the same TEST_NUM seeds as one sequential eval.sh run.
+# (script/seed_pool.py) and, like one sequential eval.sh run, score the first TEST_NUM seeds that pass the
+# expert check. Which seeds pass can differ slightly between runs.
 #
 # Usage: bash policy/versacam/eval_parallel.sh [WORKERS=6] [SCENE_CAMERAS=head_camera,front_camera] [TASK_CONFIG=aloha_demo_clean]
 # Env:   CKPT_DIR=<pi05_robotwin_lvsm checkpoint step dir> (required)  GPUS="<all visible>"

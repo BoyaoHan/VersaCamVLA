@@ -134,8 +134,9 @@ python policy/versacam/check_cameras.py stack_blocks_three
 ```
 
 `eval_parallel.sh` starts one policy server per GPU and runs several rollout workers per GPU. Tasks are taken from a
-shared queue. The workers of a task split its seeds, so every task is scored on the same expert-validated seeds as a
-sequential run. Run it from `Benchmark/RoboTwin` with the RoboTwin environment active:
+shared queue. The workers of a task share one seed counter and, like a sequential run, evaluate the policy on the first
+`TEST_NUM` seeds that pass RoboTwin's expert check. Which seeds pass can differ slightly between runs. Run it from
+`Benchmark/RoboTwin` with the RoboTwin environment active:
 
 ```bash
 cd Benchmark/RoboTwin
