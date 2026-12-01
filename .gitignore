@@ -1,0 +1,44 @@
+
+# Python environments, caches and build products
+.venv/
+venv/
+.uv-python/
+__pycache__/
+*.py[cod]
+.cache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Datasets, model weights and experiment outputs
+/data/
+/datasets/
+/LVSM/datasets/
+/openpi/datasets/
+checkpoints/
+metric_checkpoints/
+outputs/
+experiments/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.arrow
+*.parquet
+*.log
+
+# Machine-local configuration and credentials
+.agents/
+.codex/
+.aws/
+.vscode/
+.idea/
+.env
+.env.*
+!.env.example
+api_keys*.yaml
+.DS_Store
