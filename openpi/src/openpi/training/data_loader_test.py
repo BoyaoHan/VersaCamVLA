@@ -1,6 +1,9 @@
 import dataclasses
+import threading
 
 import jax
+import numpy as np
+import pytest
 
 from openpi.models import pi0_config
 from openpi.training import config as _config
@@ -47,8 +50,39 @@ def test_torch_data_loader_parallel():
         assert all(x.shape[0] == 4 for x in jax.tree.leaves(batch))
 
 
-def test_with_fake_dataset():
-    config = _config.get_config("debug")
+def test_device_prefetch_looks_one_batch_ahead():
+    second = threading.Event()
+    third = threading.Event()
+
+    class Samples:
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            if index == 1:
+                second.set()
+            if index == 2:
+                third.set()
+                raise ValueError("failed to load batch")
+            return {"image": {}, "image_mask": {}, "state": np.zeros(4, np.float32), "actions": index}
+
+    def loader(count):
+        raw = _data_loader.TorchDataLoader(Samples(), local_batch_size=1, num_batches=count)
+        return _data_loader.DataLoaderImpl(_config.DataConfig(), raw, jax_prefetch=True)
+
+    iterator = iter(loader(3))
+    assert next(iterator)[1].item() == 0
+    assert second.wait(5)
+    assert not third.is_set()
+    assert next(iterator)[1].item() == 1
+    with pytest.raises(ValueError, match="failed to load batch"):
+        next(iterator)
+    assert list(loader(0)) == []
+
+
+@pytest.mark.parametrize("jax_prefetch", [False, True])
+def test_with_fake_dataset(jax_prefetch):
+    config = dataclasses.replace(_config.get_config("debug"), jax_prefetch=jax_prefetch)
 
     loader = _data_loader.create_data_loader(config, skip_norm_stats=True, num_batches=2)
     batches = list(loader)

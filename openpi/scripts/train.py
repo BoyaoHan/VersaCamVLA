@@ -1,6 +1,7 @@
 import dataclasses
 import functools
 import logging
+import os
 import platform
 from typing import Any
 
@@ -26,6 +27,22 @@ import openpi.training.optimizer as _optimizer
 import openpi.training.sharding as sharding
 import openpi.training.utils as training_utils
 import openpi.training.weight_loaders as _weight_loaders
+
+
+def initialize_distributed():
+    count = int(os.environ.get("OPENPI_JAX_PROCESS_COUNT", "1"))
+    if count > 1:
+        local_count = int(os.environ["OPENPI_JAX_LOCAL_DEVICE_COUNT"])
+        jax.distributed.initialize(
+            coordinator_address=os.environ["OPENPI_JAX_COORDINATOR_ADDRESS"],
+            coordinator_bind_address=os.environ.get("OPENPI_JAX_COORDINATOR_BIND_ADDRESS"),
+            num_processes=count,
+            process_id=int(os.environ["OPENPI_JAX_PROCESS_ID"]),
+            local_device_ids=list(range(local_count)),
+            initialization_timeout=600,
+        )
+        if jax.local_device_count() != local_count or jax.device_count() != count * local_count:
+            raise RuntimeError(f"Expected {count} hosts with {local_count} devices each, got {jax.devices()}")
 
 
 def init_logging():
@@ -117,16 +134,43 @@ def init_train_state(
     state_sharding = sharding.fsdp_sharding(train_state_shape, mesh, log=True)
 
     if resume:
+        train_state_shape = jax.tree.map(
+            lambda x, s: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=s), train_state_shape, state_sharding
+        )
         return train_state_shape, state_sharding
 
-    partial_params = _load_weights_and_validate(config.weight_loader, train_state_shape.params.to_pure_dict())
+    shapes = train_state_shape.params.to_pure_dict()
+    if getattr(config.model, "scene", None) is None:
+        partial_params = _load_weights_and_validate(config.weight_loader, shapes)
+    else:
+        from openpi.models.scene import stage1_params
+
+        if not config.stage1_checkpoint:
+            raise ValueError("Set stage1_checkpoint to a Stage I LVSM encoder checkpoint")
+        logging.info("Initializing the frozen LVSM encoder from %s", config.stage1_checkpoint)
+        base = {k: v for k, v in shapes.items() if k not in {"scene_encoder", "scene_adapter", "policy_geometry"}}
+        partial_params = _load_weights_and_validate(config.weight_loader, base)
+        encoder = stage1_params(config.stage1_checkpoint, config.model.scene)
+        at.check_pytree_equality(expected=shapes["scene_encoder"], got=encoder, check_shapes=True, check_dtypes=True)
+        partial_params["scene_encoder"] = encoder
     replicated_sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    # Load each checkpoint leaf in its final FSDP layout, so initialization can reuse its buffer.
+    param_shardings = traverse_util.flatten_dict(state_sharding.params.to_pure_dict())
+    partial_shardings = traverse_util.unflatten_dict(
+        {key: param_shardings[key] for key in traverse_util.flatten_dict(partial_params)}
+    )
+    if jax.process_count() > 1:
+        partial_params = jax.tree.map(
+            lambda weight, layout: jax.make_array_from_callback(weight.shape, layout, weight.__getitem__),
+            partial_params,
+            partial_shardings,
+        )
 
     # Initialize the train state and mix in the partial params.
     train_state = jax.jit(
         init,
         donate_argnums=(1,),  # donate the partial params buffer.
-        in_shardings=replicated_sharding,
+        in_shardings=(replicated_sharding, partial_shardings),
         out_shardings=state_sharding,
     )(init_rng, partial_params)
 
@@ -193,7 +237,16 @@ def train_step(
 
 def main(config: _config.TrainConfig):
     init_logging()
-    logging.info(f"Running on: {platform.node()}")
+    initialize_distributed()
+    is_primary = jax.process_index() == 0
+    logging.info(
+        "Host %s, JAX process %d/%d, %d local devices, %d global devices",
+        platform.node(),
+        jax.process_index(),
+        jax.process_count(),
+        jax.local_device_count(),
+        jax.device_count(),
+    )
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(
@@ -215,30 +268,39 @@ def main(config: _config.TrainConfig):
         overwrite=config.overwrite,
         resume=config.resume,
     )
-    init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
+    if is_primary:
+        init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
     data_loader = _data_loader.create_data_loader(
         config,
         sharding=data_sharding,
         shuffle=True,
+        num_batches=config.num_train_steps if not resuming and config.num_train_steps > 0 else None,
     )
-    data_iter = iter(data_loader)
-    batch = next(data_iter)
-    logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
-
-    # Log images from first batch to sanity check.
-    images_to_log = [
-        wandb.Image(np.concatenate([np.array(img[i]) for img in batch[0].images.values()], axis=1))
-        for i in range(min(5, len(next(iter(batch[0].images.values())))))
-    ]
-    wandb.log({"camera_views": images_to_log}, step=0)
-
     train_state, train_state_sharding = init_train_state(config, init_rng, mesh, resume=resuming)
     jax.block_until_ready(train_state)
     logging.info(f"Initialized train state:\n{training_utils.array_tree_to_info(train_state.params)}")
 
     if resuming:
         train_state = _checkpoints.restore_state(checkpoint_manager, train_state, data_loader)
+
+    is_robotwin = data_loader.data_config().data_root is not None
+    if resuming and is_robotwin:
+        data_loader.set_scene_step(int(train_state.step))
+    stage1 = None
+    if getattr(config.model, "scene", None) is not None:
+        from openpi.models_pytorch.jax_scene_encoder import CudaSceneEncoder
+
+        stage1 = CudaSceneEncoder.for_model(nnx.merge(train_state.model_def, train_state.params))
+    data_iter = iter(data_loader)
+    batch = next(data_iter)
+    logging.info(f"Initialized data loader:\n{training_utils.array_tree_to_info(batch)}")
+
+    # Log images from first batch to sanity check.
+    if is_primary and config.wandb_enabled and not resuming:
+        cameras = [np.asarray(img.addressable_data(0)[:5]) for img in batch[0].images.values()]
+        images = [wandb.Image(np.concatenate(views, axis=1)) for views in zip(*cameras, strict=True)]
+        wandb.log({"camera_views": images}, step=0)
 
     ptrain_step = jax.jit(
         functools.partial(train_step, config),
@@ -248,15 +310,29 @@ def main(config: _config.TrainConfig):
     )
 
     start_step = int(train_state.step)
+    logging.info(
+        "Training %s from optimizer step %d to %d (global batch %d, action horizon %d, log every %d, save every %d)",
+        config.exp_name,
+        start_step,
+        config.num_train_steps,
+        config.batch_size,
+        config.model.action_horizon,
+        config.log_interval,
+        config.save_interval,
+    )
     pbar = tqdm.tqdm(
         range(start_step, config.num_train_steps),
         initial=start_step,
         total=config.num_train_steps,
         dynamic_ncols=True,
+        disable=not is_primary,
     )
 
     infos = []
     for step in pbar:
+        if stage1 is not None:
+            obs, actions = batch
+            batch = (obs.replace(scene=stage1(obs.scene)), actions)
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
@@ -264,13 +340,19 @@ def main(config: _config.TrainConfig):
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
-            pbar.write(f"Step {step}: {info_str}")
-            wandb.log(reduced_info, step=step)
+            if is_primary:
+                pbar.write(f"Step {step}: {info_str}")
+                wandb.log(reduced_info, step=step)
             infos = []
-        batch = next(data_iter)
+        if step + 1 < config.num_train_steps:
+            batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+        # Both RoboTwin runs use completed optimizer steps in their checkpoint names.
+        checkpoint_step = step + 1 if is_robotwin else step
+        if (
+            checkpoint_step % config.save_interval == 0 and checkpoint_step > start_step
+        ) or step == config.num_train_steps - 1:
+            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, checkpoint_step)
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()

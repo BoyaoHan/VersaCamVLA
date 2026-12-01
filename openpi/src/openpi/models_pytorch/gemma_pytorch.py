@@ -81,7 +81,11 @@ class PaliGemmaWithExpertModel(nn.Module):
             if any(selector in name for selector in params_to_keep_float32):
                 param.data = param.data.to(dtype=torch.float32)
 
-    def embed_image(self, image: torch.Tensor):
+    def embed_image(self, image: torch.Tensor, spatial=None):
+        if spatial is not None:
+            model = self.paligemma.model
+            features = model.vision_tower(image).last_hidden_state
+            return model.multi_modal_projector(features + spatial.to(features.dtype))
         return self.paligemma.model.get_image_features(image)
 
     def embed_language_tokens(self, tokens: torch.Tensor):

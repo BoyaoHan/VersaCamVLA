@@ -205,7 +205,7 @@ class _Module(nn.Module):
     dtype_mm: str = "float32"
 
     @nn.compact
-    def __call__(self, image, *, train=False):
+    def __call__(self, image, *, train=False, spatial_features=None):
         out = {}
 
         # Kevin edit: do patch extraction and posemb in float32,
@@ -248,6 +248,8 @@ class _Module(nn.Module):
             dtype_mm=self.dtype_mm,
             name="Transformer",
         )(x, deterministic=not train)
+        if spatial_features is not None:
+            x = x + spatial_features.astype(x.dtype)
         encoded = out["encoded"] = x
 
         if self.pool_type == "map":

@@ -8,6 +8,7 @@ from typing import Protocol
 
 from etils import epath
 import jax
+from jax.experimental import multihost_utils
 import orbax.checkpoint as ocp
 import orbax.checkpoint.future as future
 
@@ -21,21 +22,24 @@ def initialize_checkpoint_dir(
     checkpoint_dir: epath.Path | str, *, keep_period: int | None, overwrite: bool, resume: bool
 ) -> tuple[ocp.CheckpointManager, bool]:
     checkpoint_dir = epath.Path(checkpoint_dir).resolve()
-    resuming = False
-    if checkpoint_dir.exists():
-        if overwrite:
-            checkpoint_dir.rmtree()
+    exists = False
+    error = None
+    if jax.process_index() == 0:
+        try:
+            exists = checkpoint_dir.exists()
+            if exists and overwrite:
+                checkpoint_dir.rmtree()
+                logging.info("Wiped checkpoint directory %s", checkpoint_dir)
             checkpoint_dir.mkdir(parents=True, exist_ok=True)
-            logging.info(f"Wiped checkpoint directory {checkpoint_dir}")
-        elif resume:
-            resuming = True
-        else:
-            raise FileExistsError(
-                f"Checkpoint directory {checkpoint_dir} already exists. Use --overwrite or --resume "
-                "to indicate how to handle it."
-            )
-
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            error = exc
+    # All processes enter Orbax with the same directory and the same resume decision.
+    exists, failed = multihost_utils.broadcast_one_to_all((exists, error is not None))
+    if failed:
+        raise OSError(f"Process 0 could not prepare checkpoint directory {checkpoint_dir}") from error
+    if exists and not (resume or overwrite):
+        raise FileExistsError(f"Checkpoint directory {checkpoint_dir} already exists. Use --overwrite or --resume.")
+    resuming = bool(exists and resume)
 
     mngr = ocp.CheckpointManager(
         checkpoint_dir,
@@ -97,13 +101,12 @@ def restore_state(
     with at.disable_typechecking():
         # Split params that can be used for inference into a separate item.
         train_state, params = _split_params(state)
-        restored = checkpoint_manager.restore(
-            step,
-            items={
-                "train_state": train_state,
-                "params": {"params": params},
-            },
-        )
+        targets = {"train_state": train_state, "params": {"params": params}}
+        restore_args = {
+            key: ocp.args.PyTreeRestore(item=target, restore_args=ocp.checkpoint_utils.construct_restore_args(target))
+            for key, target in targets.items()
+        }
+        restored = checkpoint_manager.restore(step, args=ocp.args.Composite(**restore_args))
     return _merge_params(restored["train_state"], restored["params"])
 
 

@@ -17,11 +17,13 @@ import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
+from openpi.policies import robotwin_policy
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
+from openpi.shared.scene import SceneConfig
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
@@ -65,6 +67,8 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    data_root: str | None = None
+    episodes: tuple[int, ...] | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -96,6 +100,8 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+    # Default Arrow cache for local RoboTwin data. HF_DATASETS_CACHE can override it.
+    parquet_cache_dir: str | None = None
 
 
 class GroupFactory(Protocol):
@@ -222,6 +228,27 @@ class SimpleDataConfig(DataConfigFactory):
             self.create_base_config(assets_dirs, model_config),
             data_transforms=self.data_transforms(model_config),
             model_transforms=self.model_transforms(model_config),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class RoboTwinDataConfig(DataConfigFactory):
+    data_root: str = ""
+    episodes: tuple[int, ...] | None = None
+
+    def create(self, assets_dirs, model_config):
+        if not isinstance(model_config, pi0_config.Pi0Config) or not model_config.pi05:
+            raise ValueError("RoboTwin requires a pi05 model")
+        mask = _transforms.make_bool_mask(6, -1, 6, -1)
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            data_root=self.data_root,
+            episodes=self.episodes,
+            data_transforms=_transforms.Group(
+                inputs=[robotwin_policy.RoboTwinInputs(model_config.scene), _transforms.DeltaActions(mask)],
+                outputs=[_transforms.AbsoluteActions(mask), aloha_policy.AlohaOutputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -481,6 +508,7 @@ class TrainConfig:
 
     # Optional path to a PyTorch checkpoint to load weights from.
     pytorch_weight_path: str | None = None
+    stage1_checkpoint: str | None = None
 
     # Precision for PyTorch training.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
@@ -507,6 +535,8 @@ class TrainConfig:
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
+    # Stage the next sharded JAX batch on the local devices while the current batch trains.
+    jax_prefetch: bool = False
     # Number of train steps (batches) to run.
     num_train_steps: int = 30_000
 
@@ -557,7 +587,38 @@ class TrainConfig:
 
 
 # Use `get_config` if you need to get a config by name in your code.
+_OPENPI_ROOT = pathlib.Path(__file__).resolve().parents[3]
+_REPO_ROOT = _OPENPI_ROOT.parent
+_ROBOTWIN_ASSETS = _OPENPI_ROOT / "assets/pi05_robotwin_lvsm"
+_ROBOTWIN_BASELINE = TrainConfig(
+    name="pi05_robotwin_baseline",
+    model=pi0_config.Pi0Config(pi05=True, action_horizon=50, pytorch_compile_mode=None),
+    data=RoboTwinDataConfig(
+        repo_id="aloha_demo_clean_edge",
+        data_root=str(_REPO_ROOT / "datasets/RoboTwin"),
+        assets=AssetsConfig(assets_dir=str(_ROBOTWIN_ASSETS)),
+        base_config=DataConfig(parquet_cache_dir=str(_REPO_ROOT / ".cache/huggingface")),
+    ),
+    weight_loader=weight_loaders.CheckpointWeightLoader(str(_ROBOTWIN_ASSETS / "pi05_base/params")),
+    pytorch_weight_path=str(_ROBOTWIN_ASSETS / "pi05_base_pytorch"),
+    batch_size=256,
+    num_workers=8,
+    jax_prefetch=True,
+    num_train_steps=30_000,
+    log_interval=50,
+    save_interval=10_000,
+    keep_period=10_000,
+    lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=1_000, decay_steps=30_000),
+    ema_decay=None,
+)
 _CONFIGS = [
+    _ROBOTWIN_BASELINE,
+    dataclasses.replace(
+        _ROBOTWIN_BASELINE,
+        name="pi05_robotwin_lvsm",
+        model=dataclasses.replace(_ROBOTWIN_BASELINE.model, scene=SceneConfig()),
+        stage1_checkpoint=str(_ROBOTWIN_ASSETS / "lvsm/ckpt_0000000000015000.pt"),
+    ),
     #
     # Inference Aloha configs.
     #

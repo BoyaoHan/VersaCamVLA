@@ -152,7 +152,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         return
 
     # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
+    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
         # Create temporary directory for atomic checkpoint saving
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
@@ -439,14 +439,28 @@ def train_loop(config: _config.TrainConfig):
         )
 
     # Load weights from weight_loader if specified (for fine-tuning)
-    if config.pytorch_weight_path is not None:
-        logging.info(f"Loading weights from: {config.pytorch_weight_path}")
-
-        model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
-        safetensors.torch.load_model(
-            (model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model), model_path
-        )
-        logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+    if not resuming:
+        target = model.module if use_ddp else model
+        if config.pytorch_weight_path is not None:
+            model_path = os.path.join(config.pytorch_weight_path, "model.safetensors")
+            if model_cfg.scene is None:
+                safetensors.torch.load_model(target, model_path)
+            else:
+                missing, extra = safetensors.torch.load_model(target, model_path, strict=False)
+                expected = {
+                    k
+                    for k in target.state_dict()
+                    if k.startswith(("scene_encoder.", "scene_adapter.", "policy_geometry."))
+                }
+                if set(missing) != expected or extra:
+                    raise ValueError(
+                        f"Invalid pi05 base weights: missing={set(missing) ^ expected}, unexpected={extra}"
+                    )
+            logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
+        if model_cfg.scene is not None:
+            if not config.stage1_checkpoint:
+                raise ValueError("Set stage1_checkpoint to a Stage I LVSM checkpoint")
+            target.scene_encoder.load_pretrained(config.stage1_checkpoint)
 
     # Optimizer + learning rate schedule from config
     warmup_steps = config.lr_schedule.warmup_steps
@@ -467,6 +481,7 @@ def train_loop(config: _config.TrainConfig):
     global_step = 0
     if resuming:
         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
+        loader.set_scene_step(global_step)
         logging.info(f"Resumed training from step {global_step}")
 
     def lr_schedule(step: int):

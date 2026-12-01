@@ -97,6 +97,22 @@ class PI0Pytorch(nn.Module):
             precision=config.dtype,
         )
 
+        if config.scene is not None:
+            from openpi.models_pytorch.scene_adapter import PluckerEncoder
+            from openpi.models_pytorch.scene_adapter import SceneAdapter
+            from openpi.models_pytorch.scene_encoder import SceneEncoder
+
+            c = config.scene
+            self.scene_encoder = SceneEncoder(c)
+            self.scene_adapter = SceneAdapter(
+                input_hw=c.grid_size,
+                input_dim=c.width,
+                latent_dim=c.adapter_width,
+                output_hw=c.output_hw,
+                output_dim=paligemma_config.width,
+            )
+            self.policy_geometry = PluckerEncoder()
+
         self.action_in_proj = nn.Linear(config.action_dim, action_expert_config.width)
         self.action_out_proj = nn.Linear(action_expert_config.width, config.action_dim)
 
@@ -185,7 +201,7 @@ class PI0Pytorch(nn.Module):
         return time.to(dtype=torch.float32, device=device)
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks
+        self, images, img_masks, lang_tokens, lang_masks, scene=None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for PaliGemma transformer processing.
@@ -194,13 +210,20 @@ class PI0Pytorch(nn.Module):
         pad_masks = []
         att_masks = []
 
-        # Process images
-        for img, img_mask in zip(images, img_masks, strict=True):
+        spatial = None
+        if self.config.scene is not None:
+            from openpi.models_pytorch.camera import plucker_rays
 
-            def image_embed_func(img):
-                return self.paligemma_with_expert.embed_image(img)
+            if scene is None:
+                raise ValueError("Missing RoboTwin scene observation")
+            rays = plucker_rays(scene["policy_intrinsics"], scene["policy_poses"], 224, 224, rotated=True)
+            spatial = self.policy_geometry(rays.flatten(0, 1)).unflatten(0, rays.shape[:2])
 
-            img_emb = self._apply_checkpoint(image_embed_func, img)
+        for index, (img, img_mask) in enumerate(zip(images, img_masks, strict=True)):
+            if spatial is None:
+                img_emb = self._apply_checkpoint(self.paligemma_with_expert.embed_image, img)
+            else:
+                img_emb = self._apply_checkpoint(self.paligemma_with_expert.embed_image, img, spatial[:, index])
 
             bsize, num_img_embs = img_emb.shape[:2]
 
@@ -224,6 +247,15 @@ class PI0Pytorch(nn.Module):
         # full attention between image and language inputs
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
+
+        if spatial is not None:
+            rgb = scene["rgb"].permute(0, 1, 4, 2, 3)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=rgb.is_cuda and self.config.dtype == "bfloat16"):
+                latents = self.scene_encoder(rgb, scene["intrinsics"], scene["poses"], scene["mask"])
+                scene_tokens = self.scene_adapter(latents)
+            embs.append(scene_tokens.to(embs[0].dtype))
+            pad_masks.append(torch.ones(scene_tokens.shape[:2], dtype=torch.bool, device=rgb.device))
+            att_masks += [0] * scene_tokens.shape[1]
 
         embs = torch.cat(embs, dim=1)
         pad_masks = torch.cat(pad_masks, dim=1)
@@ -328,7 +360,9 @@ class PI0Pytorch(nn.Module):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, observation.scene
+        )
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
         if (
             self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
@@ -383,7 +417,9 @@ class PI0Pytorch(nn.Module):
 
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, observation.scene
+        )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 

@@ -10,6 +10,7 @@ from openpi.models import model as _model
 import openpi.models.gemma as _gemma
 from openpi.shared import array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
+from openpi.shared.scene import SceneConfig
 
 if TYPE_CHECKING:
     from openpi.models.pi0 import Pi0
@@ -32,9 +33,12 @@ class Pi0Config(_model.BaseModelConfig):
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
+    scene: SceneConfig | None = None
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
+        if self.scene is not None and not self.pi05:
+            raise ValueError("RoboTwin scene conditioning requires pi05")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -67,6 +71,18 @@ class Pi0Config(_model.BaseModelConfig):
 
         with at.disable_typechecking():
             observation_spec = _model.Observation(
+                scene=None
+                if self.scene is None
+                else {
+                    "rgb": jax.ShapeDtypeStruct(
+                        (batch_size, 6, self.scene.image_size, self.scene.image_size, 3), jnp.uint8
+                    ),
+                    "intrinsics": jax.ShapeDtypeStruct((batch_size, 6, 3, 3), jnp.float32),
+                    "poses": jax.ShapeDtypeStruct((batch_size, 6, 4, 4), jnp.float32),
+                    "mask": jax.ShapeDtypeStruct((batch_size, 6), jnp.bool_),
+                    "policy_intrinsics": jax.ShapeDtypeStruct((batch_size, 3, 3, 3), jnp.float32),
+                    "policy_poses": jax.ShapeDtypeStruct((batch_size, 3, 4, 4), jnp.float32),
+                },
                 images={
                     "base_0_rgb": image_spec,
                     "left_wrist_0_rgb": image_spec,

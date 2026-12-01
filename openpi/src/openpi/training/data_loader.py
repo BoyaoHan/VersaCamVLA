@@ -1,4 +1,7 @@
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import itertools
 import logging
 import multiprocessing
 import os
@@ -9,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
 import numpy as np
+from orbax.checkpoint import multihost
 import torch
 
 import openpi.models.model as _model
@@ -17,6 +21,7 @@ from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+_cache_barriers = itertools.count()
 
 
 class Dataset(Protocol[T_co]):
@@ -128,7 +133,11 @@ class FakeDataset(Dataset):
 
 
 def create_torch_dataset(
-    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
+    data_config: _config.DataConfig,
+    action_horizon: int,
+    model_config: _model.BaseModelConfig,
+    *,
+    actions_only: bool = False,
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
@@ -136,6 +145,16 @@ def create_torch_dataset(
         raise ValueError("Repo ID is not set. Cannot create dataset.")
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
+
+    if data_config.data_root is not None:
+        from openpi.training.robotwin_dataset import RoboTwinDataset
+
+        return RoboTwinDataset(
+            data_config,
+            action_horizon,
+            actions_only=actions_only,
+            policy_only=getattr(model_config, "scene", None) is None,
+        )
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
     dataset = lerobot_dataset.LeRobotDataset(
@@ -262,6 +281,7 @@ def create_data_loader(
         shuffle=shuffle,
         num_batches=num_batches,
         num_workers=config.num_workers,
+        jax_prefetch=config.jax_prefetch,
         seed=config.seed,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
@@ -279,6 +299,7 @@ def create_torch_data_loader(
     shuffle: bool = False,
     num_batches: int | None = None,
     num_workers: int = 0,
+    jax_prefetch: bool = False,
     seed: int = 0,
     framework: str = "jax",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
@@ -297,9 +318,23 @@ def create_torch_data_loader(
             If not provided, will iterate over the dataset indefinitely.
         num_workers: The number of worker processes to use. If zero, the data loader will
             execute in the main process.
+        jax_prefetch: Stage one JAX batch ahead on the local devices.
         seed: The seed to use for shuffling the data.
     """
+    host_count = jax.process_count() if framework == "jax" else 1
+    host_index = jax.process_index() if host_count > 1 else 0
+    if host_count > 1:
+        if data_config.data_root is None:
+            raise NotImplementedError("Multi-host JAX training requires a host-sharded dataset sampler.")
+        # A cold full Arrow cache can take tens of minutes. Wait on the coordinator, outside GPU collectives.
+        wait_for_cache = functools.partial(
+            multihost.get_barrier_sync_fn(), key=f"robotwin_arrow_cache_{next(_cache_barriers)}", timeout_ms=7_200_000
+        )
+    if host_index > 0:
+        wait_for_cache()
     dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    if host_count > 1 and host_index == 0:
+        wait_for_cache()
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -312,6 +347,7 @@ def create_torch_data_loader(
                 dataset,
                 num_replicas=torch.distributed.get_world_size(),
                 rank=torch.distributed.get_rank(),
+                seed=seed if data_config.data_root is not None else 0,
                 shuffle=shuffle,
                 drop_last=True,
             )
@@ -319,7 +355,39 @@ def create_torch_data_loader(
         else:
             local_batch_size = batch_size
     else:
-        local_batch_size = batch_size // jax.process_count()
+        if data_config.data_root is not None and batch_size % jax.device_count():
+            raise ValueError("Global batch must split evenly among JAX devices")
+        local_batch_size = batch_size // host_count
+
+    scene_batch_sampler = None
+    if data_config.data_root is not None:
+        from openpi.training.robotwin_dataset import SceneBatchSampler
+
+        devices = jax.local_device_count() if framework == "jax" else 1
+        rank = torch.distributed.get_rank() if framework == "pytorch" and torch.distributed.is_initialized() else 0
+        if (
+            framework == "pytorch"
+            and torch.distributed.is_initialized()
+            and batch_size % torch.distributed.get_world_size()
+        ):
+            raise ValueError("Global batch must split evenly among PyTorch ranks")
+        if sampler is None:
+            sampler = (
+                torch.utils.data.RandomSampler(dataset) if shuffle else torch.utils.data.SequentialSampler(dataset)
+            )
+        scene_batch_sampler = SceneBatchSampler(
+            sampler,
+            local_batch_size,
+            devices,
+            rank,
+            seed,
+            pad=framework == "jax",
+            host_index=host_index,
+            host_count=host_count,
+            sample_views=getattr(model_config, "scene", None) is not None,
+        )
+        if not len(scene_batch_sampler):
+            raise ValueError(f"Dataset of {len(dataset)} frames cannot supply a full batch of {batch_size}")
 
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
@@ -328,13 +396,22 @@ def create_torch_data_loader(
         sharding=None if framework == "pytorch" else sharding,
         shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
         sampler=sampler,
+        batch_sampler=scene_batch_sampler,
         num_batches=num_batches,
         num_workers=num_workers,
         seed=seed,
         framework=framework,
     )
 
-    return DataLoaderImpl(data_config, data_loader)
+    prefetch = framework == "jax" and jax_prefetch
+    logging.info(
+        "Data loader on this process: batch=%d, workers=%d, CPU prefetch per worker=%d, JAX device prefetch=%d",
+        local_batch_size,
+        num_workers,
+        data_loader.torch_loader.prefetch_factor or 0,
+        int(prefetch),
+    )
+    return DataLoaderImpl(data_config, data_loader, jax_prefetch=prefetch)
 
 
 def create_rlds_data_loader(
@@ -389,6 +466,7 @@ class TorchDataLoader:
         sharding: jax.sharding.Sharding | None = None,
         shuffle: bool = False,
         sampler: torch.utils.data.Sampler | None = None,
+        batch_sampler=None,
         num_batches: int | None = None,
         num_workers: int = 0,
         seed: int = 0,
@@ -409,8 +487,8 @@ class TorchDataLoader:
                 execute in the main process.
             seed: The seed to use for shuffling the data.
         """
-        if jax.process_count() > 1:
-            raise NotImplementedError("Data loading with multiple processes is not supported.")
+        if framework == "jax" and jax.process_count() > 1 and batch_sampler is None:
+            raise NotImplementedError("Multi-host JAX data loading needs a host-sharded batch sampler.")
 
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
@@ -431,17 +509,24 @@ class TorchDataLoader:
 
         generator = torch.Generator()
         generator.manual_seed(seed)
+        batching = (
+            {"batch_sampler": batch_sampler}
+            if batch_sampler is not None
+            else {
+                "batch_size": local_batch_size,
+                "shuffle": sampler is None and shuffle,
+                "sampler": sampler,
+                "drop_last": True,
+            }
+        )
         self._data_loader = torch.utils.data.DataLoader(
             typing.cast(torch.utils.data.Dataset, dataset),
-            batch_size=local_batch_size,
-            shuffle=(sampler is None and shuffle),  # Don't shuffle if using sampler
-            sampler=sampler,
+            **batching,
             num_workers=num_workers,
             multiprocessing_context=mp_context,
             persistent_workers=num_workers > 0,
             collate_fn=_collate_fn,
             worker_init_fn=_worker_init_fn,
-            drop_last=True,
             generator=generator,
         )
 
@@ -527,14 +612,39 @@ class RLDSDataLoader:
                 yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
 
 
+def _prefetch_one(batches: Iterator):
+    """Start workers on the calling thread, then fetch and place one batch ahead."""
+    end = object()
+    batch = next(batches, end)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="openpi-prefetch") as pool:
+        while batch is not end:
+            pending = pool.submit(next, batches, end)
+            yield batch
+            batch = pending.result()
+
+
 class DataLoaderImpl(DataLoader):
-    def __init__(self, data_config: _config.DataConfig, data_loader: TorchDataLoader | RLDSDataLoader):
+    def __init__(
+        self,
+        data_config: _config.DataConfig,
+        data_loader: TorchDataLoader | RLDSDataLoader,
+        *,
+        jax_prefetch: bool = False,
+    ):
         self._data_config = data_config
         self._data_loader = data_loader
+        self._jax_prefetch = jax_prefetch
 
     def data_config(self) -> _config.DataConfig:
         return self._data_config
 
+    def set_scene_step(self, step: int):
+        if self._data_config.data_root is not None:
+            self._data_loader.torch_loader.batch_sampler.start_step = step
+
     def __iter__(self):
-        for batch in self._data_loader:
+        batches = iter(self._data_loader)
+        if self._jax_prefetch:
+            batches = _prefetch_one(batches)
+        for batch in batches:
             yield _model.Observation.from_dict(batch), batch["actions"]

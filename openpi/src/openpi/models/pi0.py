@@ -99,6 +99,13 @@ class Pi0(_model.BaseModel):
             self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
 
+        if config.scene is not None:
+            from openpi.models import scene as scene_model
+
+            self.scene_encoder = scene_model.SceneEncoder(config.scene, config.dtype)
+            self.scene_adapter = scene_model.SceneAdapter(config.scene, paligemma_config.width, config.dtype, rngs)
+            self.policy_geometry = scene_model.PolicyGeometry(rngs)
+
         # This attribute gets automatically set by model.train() and model.eval().
         self.deterministic = True
 
@@ -110,8 +117,14 @@ class Pi0(_model.BaseModel):
         ar_mask = []
         tokens = []
         # embed images
+        spatial = None
+        if hasattr(self, "scene_encoder"):
+            if obs.scene is None:
+                raise ValueError("Missing RoboTwin scene observation")
+            spatial = self.policy_geometry(obs.scene)
         for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+            features = None if spatial is None else spatial[:, _model.IMAGE_KEYS.index(name)]
+            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False, spatial_features=features)
 
             tokens.append(image_tokens)
             input_mask.append(
@@ -131,6 +144,12 @@ class Pi0(_model.BaseModel):
             input_mask.append(obs.tokenized_prompt_mask)
             # full attention between image and language inputs
             ar_mask += [False] * tokenized_inputs.shape[1]
+        if spatial is not None:
+            latents = obs.scene["latents"] if "latents" in obs.scene else self.scene_encoder(obs.scene)
+            scene_tokens = self.scene_adapter(latents).astype(tokens[0].dtype)
+            tokens.append(scene_tokens)
+            input_mask.append(jnp.ones(scene_tokens.shape[:2], dtype=jnp.bool_))
+            ar_mask += [False] * scene_tokens.shape[1]
         tokens = jnp.concatenate(tokens, axis=1)
         input_mask = jnp.concatenate(input_mask, axis=1)
         ar_mask = jnp.array(ar_mask)

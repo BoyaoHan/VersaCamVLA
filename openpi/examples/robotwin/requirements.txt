@@ -1,0 +1,5 @@
+# Python 3.11 with openpi's torch 2.7.1 and CUDA 12.6.
+xformers==0.0.31
+# Used by the Stage I reference comparison.
+easydict==1.13
+lpips==0.1.4

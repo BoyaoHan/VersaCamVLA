@@ -526,6 +526,11 @@ def convert_pi0_checkpoint(
     else:
         raise ValueError(f"Invalid precision: {precision}")
 
+    if model_config.scene is not None:
+        from openpi.models_pytorch.scene_encoder import load_jax_scene_modules
+
+        load_jax_scene_modules(pi0_model, initial_params["projection_params"], model_config.scene)
+
     # Save the converted model using safetensors
     os.makedirs(output_path, exist_ok=True)
 
@@ -533,7 +538,9 @@ def convert_pi0_checkpoint(
     safetensors.torch.save_model(pi0_model, os.path.join(output_path, "model.safetensors"))
 
     # Copy assets folder if it exists
-    assets_source = pathlib.Path(checkpoint_dir).parent / "assets"
+    assets_source = pathlib.Path(checkpoint_dir) / "assets"
+    if not assets_source.exists():
+        assets_source = pathlib.Path(checkpoint_dir).parent / "assets"
     if assets_source.exists():
         assets_dest = pathlib.Path(output_path) / "assets"
         if assets_dest.exists():

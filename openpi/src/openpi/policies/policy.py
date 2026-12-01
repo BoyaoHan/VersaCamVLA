@@ -54,6 +54,7 @@ class Policy(BasePolicy):
         self._metadata = metadata or {}
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
+        self._scene_encoder = None
 
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
@@ -61,6 +62,10 @@ class Policy(BasePolicy):
             self._sample_actions = model.sample_actions
         else:
             # JAX model setup
+            if hasattr(model, "scene_encoder"):
+                from openpi.models_pytorch.jax_scene_encoder import CudaSceneEncoder
+
+                self._scene_encoder = CudaSceneEncoder.for_model(model)
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
 
@@ -87,8 +92,10 @@ class Policy(BasePolicy):
                 noise = noise[None, ...]  # Make it (1, action_horizon, action_dim)
             sample_kwargs["noise"] = noise
 
-        observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
+        if self._scene_encoder is not None:
+            inputs["scene"] = self._scene_encoder(inputs["scene"])
+        observation = _model.Observation.from_dict(inputs)
         outputs = {
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
