@@ -1,0 +1,15 @@
+# Basic experiment configuration (keep unchanged)
+policy_name: null
+task_name: null
+task_config: null
+ckpt_setting: null
+seed: null
+instruction_type: seen
+
+# openpi server: scripts/serve_policy.py policy:checkpoint --policy.config pi05_robotwin_lvsm
+host: 127.0.0.1
+port: 8000
+# Cameras for the LVSM scene encoder (1-6). The π0.5 RGB branch always uses head + both wrists.
+scene_cameras: [head_camera, front_camera]
+pi0_step: 50
+test_num: 100

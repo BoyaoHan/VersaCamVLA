@@ -14,6 +14,8 @@ from .._GLOBAL_CONFIGS import CONFIGS_PATH
 import os
 from sapien.sensor import StereoDepthSensor, StereoDepthSensorConfig
 
+from .pose_sampling import sample_agent_camera_pose
+
 try:
     import pytorch3d.ops as torch3d_ops
 
@@ -42,7 +44,7 @@ except:
 
 class Camera:
 
-    def __init__(self, bias=0, random_head_camera_dis=0, **kwags):
+    def __init__(self, bias=0, random_head_camera_dis=0, random_extra_camera_dis=0, **kwags):
         """ """
         self.pcd_crop = kwags.get("pcd_crop", False)
         self.pcd_down_sample_num = kwags.get("pcd_down_sample_num", 0)
@@ -50,6 +52,16 @@ class Camera:
         self.pcd_crop_bbox[0][2] += bias
         self.table_z_bias = bias
         self.random_head_camera_dis = random_head_camera_dis
+        self.random_extra_camera_dis = random_extra_camera_dis
+        self.workspace = [-0.032, 0.0075, 0.74]
+
+        random_setting = kwags.get("domain_randomization", {})
+        self.agent_camera_pose_level = int(random_setting.get("agent_camera_pose_level", 0))
+        self.agent_camera_pose_seed_offset = int(random_setting.get("agent_camera_pose_seed_offset", 1_000_003))
+        episode_seed = int(kwags.get("seed", 0))
+        self.agent_camera_pose_seed = episode_seed + self.agent_camera_pose_seed_offset
+        self.agent_camera_pose_rng = np.random.default_rng(self.agent_camera_pose_seed)
+        self.agent_camera_pose_sample = None
 
         self.static_camera_config = []
         self.head_camera_type = kwags["camera"].get("head_camera_type", "D435")
@@ -89,18 +101,92 @@ class Camera:
         # sensor_mount_actor = scene.create_actor_builder().build_kinematic()
 
         # camera_args = get_camera_config()
-        def create_camera(camera_info, random_head_camera_dis=0):
+        def create_camera(camera_info, random_dis=0, is_head=False):
             if camera_info["type"] not in camera_args.keys():
                 raise ValueError(f"Camera type {camera_info['type']} not supported")
 
             camera_config = camera_args[camera_info["type"]]
             cam_pos = np.array(camera_info["position"])
-            vector = np.random.randn(3)
-            random_dir = vector / np.linalg.norm(vector)
-            cam_pos = cam_pos + random_dir * np.random.uniform(low=0, high=random_head_camera_dis)
-            cam_forward = np.array(camera_info["forward"]) / np.linalg.norm(np.array(camera_info["forward"]))
-            cam_left = np.array(camera_info["left"]) / np.linalg.norm(np.array(camera_info["left"]))
-            up = np.cross(cam_forward, cam_left)
+            look_at_workspace = False
+            if camera_info["name"] == "agent_camera" and self.agent_camera_pose_level > 0:
+                cam_pos, self.agent_camera_pose_sample = sample_agent_camera_pose(
+                    nominal_position=cam_pos,
+                    workspace=np.asarray(self.workspace),
+                    level=self.agent_camera_pose_level,
+                    rng=self.agent_camera_pose_rng,
+                )
+                self.agent_camera_pose_sample["seed"] = self.agent_camera_pose_seed
+                look_at_workspace = True
+                print(
+                    "Agent camera pose shift: "
+                    f"level={self.agent_camera_pose_level}, "
+                    f"seed={self.agent_camera_pose_seed}, "
+                    f"azimuth_offset={self.agent_camera_pose_sample['azimuth_offset_deg']:.3f} deg, "
+                    f"elevation={self.agent_camera_pose_sample['elevation_deg']:.3f} deg, "
+                    f"radius_scale={self.agent_camera_pose_sample['radius_scale']:.4f}, "
+                    f"position={np.round(cam_pos, 4).tolist()}"
+                )
+            elif random_dis > 0:
+                if is_head:
+                    # Head: spherical resample around the workspace, same shape
+                    # as the extra-camera branch. The upper z is clipped to the
+                    # original mount height so the perturbed head camera never
+                    # ends up farther from the table than the original.
+                    workspace_center = np.array(self.workspace)
+                    offset = cam_pos - workspace_center
+                    base_dist = np.linalg.norm(offset)
+                    base_azimuth = np.arctan2(offset[1], offset[0])
+                    original_z = cam_pos[2]
+
+                    new_dist = np.random.uniform(0.8 * base_dist, 1.2 * base_dist)
+                    new_azimuth = np.random.uniform(base_azimuth - np.pi / 2,
+                                                     base_azimuth + np.pi / 2)
+                    new_elevation_rad = np.deg2rad(np.random.uniform(25.0, 75.0))
+                    cam_pos = workspace_center + np.array([
+                        new_dist * np.cos(new_elevation_rad) * np.cos(new_azimuth),
+                        new_dist * np.cos(new_elevation_rad) * np.sin(new_azimuth),
+                        new_dist * np.sin(new_elevation_rad),
+                    ])
+                    cam_pos[0] = np.clip(cam_pos[0], -0.6, 0.6)
+                    cam_pos[1] = np.clip(cam_pos[1], -0.45, 0.45)
+                    cam_pos[2] = np.clip(cam_pos[2], 0.8 + self.table_z_bias, original_z)
+                else:
+                    # Extra: resample in spherical coords around the workspace.
+                    # random_dis only acts as the on/off gate; magnitude is set by the
+                    # 0.8x-1.2x base_dist multiplier below.
+                    workspace_center = np.array(self.workspace)
+                    offset = cam_pos - workspace_center
+                    base_dist = np.linalg.norm(offset)
+                    base_azimuth = np.arctan2(offset[1], offset[0])
+                    new_dist = np.random.uniform(0.8 * base_dist, 1.2 * base_dist)
+                    new_azimuth = np.random.uniform(base_azimuth - np.pi / 2,
+                                                     base_azimuth + np.pi / 2)
+                    new_elevation_deg = np.random.uniform(25.0, 75.0)
+                    new_elevation_rad = np.deg2rad(new_elevation_deg)
+                    cam_pos = workspace_center + np.array([
+                        new_dist * np.cos(new_elevation_rad) * np.cos(new_azimuth),
+                        new_dist * np.cos(new_elevation_rad) * np.sin(new_azimuth),
+                        new_dist * np.sin(new_elevation_rad),
+                    ])
+                    cam_pos[0] = np.clip(cam_pos[0], -0.6, 0.6)
+                    cam_pos[1] = np.clip(cam_pos[1], -0.45, 0.45)
+                    cam_pos[2] = max(cam_pos[2], 0.8 + self.table_z_bias)
+                look_at_workspace = True
+
+            if look_at_workspace:
+                # Re-aim the perturbed camera at the workspace center so the
+                # interaction region stays in view after the position jitter.
+                target = np.array(self.workspace)
+                cam_forward = target - cam_pos
+                cam_forward = cam_forward / np.linalg.norm(cam_forward)
+                world_up = np.array([0.0, 0.0, 1.0])
+                cam_left = np.cross(world_up, cam_forward)
+                cam_left = cam_left / np.linalg.norm(cam_left)
+                up = np.cross(cam_forward, cam_left)
+            else:
+                cam_forward = np.array(camera_info["forward"]) / np.linalg.norm(np.array(camera_info["forward"]))
+                cam_left = np.array(camera_info["left"]) / np.linalg.norm(np.array(camera_info["left"]))
+                up = np.cross(cam_forward, cam_left)
             mat44 = np.eye(4)
             mat44[:3, :3] = np.stack([cam_forward, cam_left, up], axis=1)
             mat44[:3, 3] = cam_pos
@@ -186,7 +272,8 @@ class Camera:
                     camera_info["type"] = self.head_camera_type
                     # camera, sensor_camera, camera_config = create_camera(camera_info)
                     camera, camera_config = create_camera(camera_info,
-                                                          random_head_camera_dis=self.random_head_camera_dis)
+                                                          random_dis=self.random_head_camera_dis,
+                                                          is_head=True)
                     self.static_camera_list.append(camera)
                     self.static_camera_name.append(camera_info["name"])
                     # self.static_sensor_camera_list.append(sensor_camera)
@@ -210,7 +297,9 @@ class Camera:
                     # )
             else:
                 # camera, sensor_camera, camera_config = create_camera(camera_info)
-                camera, camera_config = create_camera(camera_info)
+                camera, camera_config = create_camera(camera_info,
+                                                      random_dis=self.random_extra_camera_dis,
+                                                      is_head=False)
                 self.static_camera_list.append(camera)
                 self.static_camera_name.append(camera_info["name"])
                 # self.static_sensor_camera_list.append(sensor_camera)

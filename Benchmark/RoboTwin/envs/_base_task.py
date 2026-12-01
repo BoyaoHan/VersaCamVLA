@@ -1,10 +1,10 @@
 import os
 import re
-import shutil
 import sapien.core as sapien
 from sapien.render import clear_cache as sapien_clear_cache
 from sapien.utils.viewer import Viewer
 import numpy as np
+import cv2
 import gymnasium as gym
 import pdb
 import toppra as ta
@@ -78,6 +78,7 @@ class Base_Task(gym.Env):
         self.cluttered_table = random_setting.get("cluttered_table", False)
         self.clean_background_rate = random_setting.get("clean_background_rate", 1)
         self.random_head_camera_dis = random_setting.get("random_head_camera_dis", 0)
+        self.random_extra_camera_dis = random_setting.get("random_extra_camera_dis", 0)
         self.random_table_height = random_setting.get("random_table_height", 0)
         self.random_light = random_setting.get("random_light", False)
         self.crazy_random_light_rate = random_setting.get("crazy_random_light_rate", 0)
@@ -219,7 +220,15 @@ class Base_Task(gym.Env):
 
         # declare sapien scene
         scene_config = sapien.SceneConfig()
-        self.scene = self.engine.create_scene(scene_config)
+        render_device = os.environ.get("VERSACAM_RENDER_DEVICE")
+        if render_device:
+            sapien.physx.set_scene_config(scene_config)
+            self.scene = sapien.Scene([
+                sapien.physx.PhysxCpuSystem(),
+                sapien.render.RenderSystem(render_device),
+            ])
+        else:
+            self.scene = self.engine.create_scene(scene_config)
         # set simulation timestep
         self.scene.set_timestep(kwargs.get("timestep", 1 / 250))
         # add ground to scene
@@ -318,10 +327,10 @@ class Base_Task(gym.Env):
     def get_cluttered_table(self, cluttered_numbers=10, xlim=[-0.59, 0.59], ylim=[-0.34, 0.34], zlim=[0.741]):
         self.record_cluttered_objects = []  # record cluttered objects
 
-        # Rebind instead of mutating: the defaults are shared across calls, so
-        # in-place updates would accumulate the table offset (see #288).
-        xlim = [xlim[0] + self.table_xy_bias[0], xlim[1] + self.table_xy_bias[0]]
-        ylim = [ylim[0] + self.table_xy_bias[1], ylim[1] + self.table_xy_bias[1]]
+        xlim[0] += self.table_xy_bias[0]
+        xlim[1] += self.table_xy_bias[0]
+        ylim[0] += self.table_xy_bias[1]
+        ylim[1] += self.table_xy_bias[1]
 
         if np.random.rand() < self.clean_background_rate:
             return
@@ -409,6 +418,7 @@ class Base_Task(gym.Env):
         self.cameras = Camera(
             bias=self.table_z_bias,
             random_head_camera_dis=self.random_head_camera_dis,
+            random_extra_camera_dis=self.random_extra_camera_dis,
             **kwags,
         )
         self.cameras.load_camera(self.scene)
@@ -525,71 +535,6 @@ class Base_Task(gym.Env):
         save_pkl(self.folder_path["cache"] + f"{self.FRAME_IDX}.pkl", pkl_dic)  # use cache
         self.FRAME_IDX += 1
 
-    # Bound applied to a joint whose URDF limit is a placeholder: curobo plans
-    # in unwrapped joint space, so on such a joint any planned value past ±π is
-    # a wrap of a reachable pose, not a distinct pose.
-    _JOINT_WRAP_LIMIT = math.pi
-    # A URDF limit at or beyond ±2π constrains nothing a wrap check cares about
-    # and is treated as a placeholder (aloha-agilex and ARX-X5 write ±10 rad).
-    _JOINT_LIMIT_PLACEHOLDER = 2 * math.pi
-
-    @classmethod
-    def _arm_joint_bounds(cls, arm_joints):
-        """Per-joint (lower, upper) legality bounds, ordered like the columns of
-        a planned path's ``position`` array. A credible URDF limit is used as is
-        — franka's joint6 legally reaches 3.752 rad — while a placeholder limit
-        falls back to ±π to catch unwrapped plans."""
-        bounds = []
-        for joint in arm_joints:
-            limits = np.asarray(joint.get_limits(), dtype=np.float64).reshape(-1)
-            lower, upper = float(limits[0]), float(limits[1])
-            if not (lower >= -cls._JOINT_LIMIT_PLACEHOLDER):  # False for -inf/nan
-                lower = -cls._JOINT_WRAP_LIMIT
-            if not (upper <= cls._JOINT_LIMIT_PLACEHOLDER):
-                upper = cls._JOINT_WRAP_LIMIT
-            bounds.append((lower, upper))
-        return np.asarray(bounds, dtype=np.float64)
-
-    @classmethod
-    def _joint_path_excess(cls, joint_path, bounds):
-        """The farthest any planned waypoint strays outside its joint's bounds,
-        in radians; 0.0 when every waypoint is legal."""
-        excess = 0.0
-        for item in joint_path or []:
-            if not isinstance(item, dict):
-                continue
-            position = item.get("position")
-            if position is None:
-                continue
-            values = np.asarray(position, dtype=np.float64)
-            if values.size == 0:
-                continue
-            values = values.reshape(-1, values.shape[-1])
-            if len(bounds) and values.shape[1] == len(bounds):
-                over = np.maximum(bounds[:, 0] - values, values - bounds[:, 1])
-            else:
-                # Unknown column layout; fall back to the wrap bound everywhere.
-                over = np.abs(values) - cls._JOINT_WRAP_LIMIT
-            excess = max(excess, float(over.max()))
-        return excess
-
-    def planned_joints_legal(self):
-        """Planned arm joints must stay inside each joint's legal range: the
-        URDF limit where it is a real hardware bound, ±π where the URDF leaves
-        the joint effectively unbounded and a larger value can only be curobo
-        planning an unwrapped wrap (place_dual_shoes reached -7.18 rad)."""
-        excess = max(
-            self._joint_path_excess(
-                self.left_joint_path,
-                self._arm_joint_bounds(self.robot.left_arm_joints),
-            ),
-            self._joint_path_excess(
-                self.right_joint_path,
-                self._arm_joint_bounds(self.robot.right_arm_joints),
-            ),
-        )
-        return excess <= 0.0, excess
-
     def save_traj_data(self, idx):
         file_path = os.path.join(self.save_dir, "_traj_data", f"episode{idx}.pkl")
         traj_data = {
@@ -605,23 +550,16 @@ class Base_Task(gym.Env):
             traj_data = pickle.load(f)
         return traj_data
 
-    def merge_pkl_to_hdf5_video(self, instructions=None):
+    def merge_pkl_to_hdf5_video(self):
         if not self.save_data:
             return
         cache_path = self.folder_path["cache"]
-        episode_name = f"episode_{self.ep_num:07d}"
-        target_file_path = f"{self.save_dir}/data/{episode_name}.hdf5"
-        target_video_path = f"{self.save_dir}/video/{episode_name}.mp4"
+        target_file_path = f"{self.save_dir}/data/episode{self.ep_num}.hdf5"
+        target_video_path = f"{self.save_dir}/video/episode{self.ep_num}.mp4"
         # print('Merging pkl to hdf5: ', cache_path, ' -> ', target_file_path)
 
         os.makedirs(f"{self.save_dir}/data", exist_ok=True)
-        process_folder_to_hdf5_video(
-            cache_path,
-            target_file_path,
-            target_video_path,
-            instructions=instructions,
-            frequency=int(self.save_freq or 15),
-        )
+        process_folder_to_hdf5_video(cache_path, target_file_path, target_video_path)
 
     def remove_data_cache(self):
         folder_path = self.folder_path["cache"]
@@ -645,8 +583,41 @@ class Base_Task(gym.Env):
         self.left_joint_path = args.get("left_joint_path", [])
         self.right_joint_path = args.get("right_joint_path", [])
 
+    # Fixed camera layout for composite eval videos. Must stay in sync with
+    # the `video_size` computed in script/eval_policy.py and
+    # script/eval_policy_client.py.
+    EVAL_VIDEO_CAMERA_ORDER = [
+        "head_camera", "front_camera", "agent_camera", "top_camera",
+        "left_side_camera", "right_side_camera", "left_camera", "right_camera",
+    ]
+    EVAL_VIDEO_GRID_COLS = 4
+
     def _set_eval_video_ffmpeg(self, ffmpeg):
         self.eval_video_ffmpeg = ffmpeg
+
+    def _compose_eval_video_frame(self):
+        """Return a single uint8 (H_total, W_total, 3) RGB frame stacking every
+        available camera into a fixed grid. Cameras whose frames are missing
+        from self.now_obs (e.g. disabled via collect_*_camera) become black tiles
+        so the grid dimensions stay constant."""
+        obs = self.now_obs["observation"]
+        sample = next(iter(obs.values()))["rgb"]
+        H, W = sample.shape[:2]
+        cols = self.EVAL_VIDEO_GRID_COLS
+        order = self.EVAL_VIDEO_CAMERA_ORDER
+        rows = (len(order) + cols - 1) // cols
+
+        grid = np.zeros((rows * H, cols * W, 3), dtype=np.uint8)
+        for idx, name in enumerate(order):
+            r, c = divmod(idx, cols)
+            cam_obs = obs.get(name)
+            if cam_obs is None or "rgb" not in cam_obs:
+                continue
+            tile = cam_obs["rgb"]
+            if tile.shape[:2] != (H, W):
+                tile = cv2.resize(tile, (W, H))
+            grid[r * H:(r + 1) * H, c * W:(c + 1) * W] = tile
+        return grid
 
     def close_env(self, clear_cache=False):
         if clear_cache:
@@ -1555,7 +1526,7 @@ class Base_Task(gym.Env):
 
         eval_video_freq = 1  # fixed
         if (self.eval_video_path is not None and self.take_action_cnt % eval_video_freq == 0):
-            self.eval_video_ffmpeg.stdin.write(self.now_obs["observation"]["head_camera"]["rgb"].tobytes())
+            self.eval_video_ffmpeg.stdin.write(self._compose_eval_video_frame().tobytes())
 
         self.take_action_cnt += 1
         print(f"step: \033[92m{self.take_action_cnt} / {self.step_lim}\033[0m", end="\r")
@@ -1725,13 +1696,17 @@ class Base_Task(gym.Env):
                 now_right_id += 1
 
             self.scene.step()
-            self._update_render()
-                
+            demo_step_callback = getattr(self, "_demo_step_callback", None)
+            if demo_step_callback is not None:
+                demo_step_callback()
+            else:
+                self._update_render()
+
             if self.check_success():
                 self.eval_success = True
                 self.get_obs() # update obs
                 if (self.eval_video_path is not None):
-                    self.eval_video_ffmpeg.stdin.write(self.now_obs["observation"]["head_camera"]["rgb"].tobytes())
+                    self.eval_video_ffmpeg.stdin.write(self._compose_eval_video_frame().tobytes())
                 return
 
         self._update_render()
