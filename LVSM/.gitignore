@@ -12,6 +12,8 @@ pretrained_model
 __pycache__/
 *.py[cod]
 *$py.class
+visualize/
+videos/
 
 
 # Distribution / packaging

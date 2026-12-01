@@ -14,8 +14,9 @@ import random
 import yaml
 import wandb
 import shutil
-import copy
+import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import time
 
 #################Init Config  Begins#################
@@ -41,22 +42,31 @@ def init_config():
     parser = argparse.ArgumentParser()
 
     parser.add_argument("--config", "-c", required=True)
+    parser.add_argument("--task", "-t", default=None)
     parser.add_argument("overrides", nargs="*")  # Capture all "key=value" args
     args = parser.parse_args()
 
-    # Load base config
-    config = OmegaConf.load(args.config)
-
-    # Parse CLI overrides using OmegaConf's native CLI parser
-    processed_overrides = process_overrides(args.overrides)
-    cli_overrides = OmegaConf.from_cli(processed_overrides)
-
-    # Merge configs (with type-safe automatic conversion)
-    config = OmegaConf.merge(config, cli_overrides)
+    config_path = Path(args.config)
+    config = OmegaConf.load(config_path)
+    base_config = config.pop("base_config", None)
+    layers = [OmegaConf.load(config_path.parent / base_config)] if base_config else []
+    layers.extend([config, OmegaConf.from_cli(process_overrides(args.overrides))])
+    # Apply legacy names at the precedence of the file or CLI override that uses them.
+    for layer in layers:
+        inference = layer.get("inference", {})
+        if "inference_out_dir" in layer and "inference_out_dir" not in inference:
+            OmegaConf.update(layer, "inference.inference_out_dir", "${inference_out_dir}")
+        if "num_input_views" in layer.get("training", {}) and "num_input_views" not in inference:
+            OmegaConf.update(layer, "inference.num_input_views", "${training.num_input_views}")
+    config = OmegaConf.merge(*layers)
 
     # Convert to EasyDict if needed
     config = OmegaConf.to_container(config, resolve=True)
     config = edict(config)
+    if args.task is not None:
+        config.task = args.task
+    elif 'task' not in config:
+        config.task = None
     return config
 
 #################Init Config End#################
@@ -121,7 +131,7 @@ def local_backup_src_code(
     dst_dir,
     max_size_MB=4.0,
     extension_to_backup=(".py", ".yaml", ".sh", ".bash", ".json"),
-    exclude_dirs=("wandb", ".git", "checkpoints", "experiments"),
+    exclude_dirs=("wandb", ".git", "checkpoints", "experiments", ".venv"),
     verbose=True,
 ):
     """
@@ -168,7 +178,7 @@ def local_backup_src_code(
         # Filter files by extension
         for filename in filenames:
             file_ext = os.path.splitext(filename)[1]
-            if file_ext not in extension_set:
+            if file_ext not in extension_set or filename.startswith("api_keys"):
                 continue
                 
             src_file = current_path / filename
@@ -216,40 +226,39 @@ def local_backup_src_code(
 
 
 def init_wandb_and_backup(config):
-    # API key validation
-    assert os.path.exists(
-        config.training.api_key_path
-    ), f"API key file does not exist: {config.training.api_key_path}"
-    api_keys = edict(yaml.safe_load(open(config.training.api_key_path, "r")))
-    assert api_keys.wandb is not None, "Wandb API key not found in api key file"
+    training = config.training
+    if "{date}" in (training.wandb_exp_name or ""):
+        run_date = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        training.wandb_exp_name = training.wandb_exp_name.replace("{date}", run_date)
+    mode = os.environ.get("WANDB_MODE", training.get("wandb_mode"))
+    key_file = training.get("api_key_path")
+    if mode not in ("offline", "disabled") and not os.environ.get("WANDB_API_KEY") and key_file and Path(key_file).is_file():
+        with open(key_file) as stream:
+            key = yaml.safe_load(stream).get("wandb")
+        if key:
+            os.environ["WANDB_API_KEY"] = key
 
-    # WandB setup and login
-    os.environ["WANDB_API_KEY"] = api_keys.wandb
-
-    # WandB initialization
-    config_copy = copy.deepcopy(config)
-    wandb.init(
-        project=config.training.wandb_project,
-        name=config.training.wandb_exp_name,
-        config=config_copy,
-    )
+    # EasyDict contains nested dict subclasses. Save plain YAML so the run can be read with safe_load.
+    config_copy = json.loads(json.dumps(config))
+    wandb.init(project=training.wandb_project, name=training.wandb_exp_name, config=config_copy, mode=mode)
 
     # Source code backup
     cur_dir = os.path.dirname(os.path.realpath(__file__))
     trgt_dir = os.path.join(config.training.checkpoint_dir, "src", os.path.basename(cur_dir))
     os.makedirs(trgt_dir, exist_ok=True)
     extension_to_backup=(".py", ".yaml", ".sh", ".bash", ".json")
-    exclude_dirs=("wandb", ".git", "checkpoints", "experiments")
+    exclude_dirs=("wandb", ".git", "checkpoints", "experiments", ".venv")
     local_backup_src_code(cur_dir, trgt_dir, extension_to_backup=extension_to_backup, exclude_dirs=exclude_dirs)
 
     # Save config file
     config_save_path = os.path.join(config.training.checkpoint_dir, "config.yaml")
     with open(config_save_path, 'w') as f:
-        yaml.dump(dict(config), f)
+        yaml.safe_dump(config_copy, f, sort_keys=False)
 
-    wandb.run.log_code(
-        trgt_dir,  
-        include_fn=lambda path: path.endswith(extension_to_backup),
-    )
+    if not wandb.run.settings.disable_code:
+        wandb.run.log_code(
+            trgt_dir,
+            include_fn=lambda path: path.endswith(extension_to_backup),
+        )
 
 

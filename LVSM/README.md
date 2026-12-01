@@ -29,100 +29,58 @@
 <br>
 
 
-## 0. Clarification
+## VersaCamVLA Stage I
 
-This is the **official repository** for the paper _"LVSM: A Large View Synthesis Model with Minimal 3D Inductive Bias"_.
-
-The code here is a **re-implementation** and **differs** from the original version developed at Adobe. However, the provided checkpoints are from the original Adobe implementation and were trained inside Adobe.
-
-We have verified that the re-implemented version matches the performance of the original. For any questions or issues, please contact Haian Jin at [haianjin0415@gmail.com](mailto:haianjin0415@gmail.com).
-
----
-
-
+This component adapts the LVSM encoder-decoder to RoboTwin. It encodes calibrated camera views into scene tokens and reconstructs RGB, semantic and edge images from target camera poses. The original LVSM checkpoints were trained at Adobe.
 
 ## 1. Preparation
 
-### Environment
-```
-conda create -n LVSM python=3.11
-conda activate LVSM
-pip install -r requirements.txt
-```
-As we used [xformers](https://github.com/facebookresearch/xformers) `memory_efficient_attention`, the GPU device compute capability needs > 8.0. Otherwise, it would pop up an error. Check your GPU compute capability in [CUDA GPUs Page](https://developer.nvidia.com/cuda-gpus#compute).
+Run the commands below from `LVSM/` with the LVSM Python 3.11 environment active. A local virtual environment can be activated with `source .venv/bin/activate`. Training and inference use CUDA, NCCL and xFormers attention. The Python dependencies are listed in [requirements.txt](requirements.txt).
 
-### Data
-Download the RealEstate10K dataset from [this link](http://schadenfreude.csail.mit.edu:8000/), which is provided by [pixelSplat](https://github.com/dcharatan/pixelsplat), and `unzip` the zip file and put the data in `YOUR_RAW_DATAPATH`.
-Run the following command to preprocess the data into our format.
-```bash
-python process_data.py --base_path YOUR_RAW_DATAPATH --output_dir YOUR_PROCESSED_DATAPATH --mode ['train' or 'test']
-```
-
-### Checkpoints
-The scene-level evaluation is conducted on the [RealEstate10K](http://schadenfreude.csail.mit.edu:8000/) dataset prepocessed by [pixelSplat](https://github.com/dcharatan/pixelsplat). The model checkpoints are host on [HuggingFace](https://huggingface.co/coast01/LVSM/tree/main). 
-
-| Model | PSNR  | SSIM  | LPIPS |
-| ----- | ----- | ----- | ----- |
-| [LVSM Decoder-Only Scene-Level res256×256 (full)](https://huggingface.co/coast01/LVSM/resolve/main/scene_decoder_only_256.pt?download=true) | 29.67 | 0.906 | 0.098 |
-| [LVSM Encoder-Decoder Scene-Level res256×256 (full)](https://huggingface.co/coast01/LVSM/resolve/main/scene_encoder_decoder_256.pt?download=true) | 28.60 | 0.893 | 0.114 |
-| [LVSM Decoder-Only Scene-Level res512×512](https://huggingface.co/coast01/LVSM/blob/main/lvsm_scene_decoder_only_res512.pt) | N/A | N/A | N/A |
-| [LVSM Encoder-Decoder Scene-Level res512×512](https://huggingface.co/coast01/LVSM/blob/main/lvsm_scene_encoder_decoder_res512.pt) | N/A | N/A | N/A |
-
-As we discussed in the limitation sections of this paper:
-
->Our model’s performance degrades when provided with images with aspect ratios and resolutions different from those seen during training.
-
-Therefore, if you plan to use the model for inference at resolutions or aspect ratios different from those used to train our provided checkpoints (256×256 or 512×512), we recommend fine-tuning the model for the specific resolution and aspect ratio.
-
-
+Relative to `LVSM/`, `configs/robotwin/all.yaml` reads the RoboTwin LeRobot dataset from `../datasets/RoboTwin` and the upstream LVSM checkpoint from `../checkpoints/LVSM/scene_encoder_decoder_256.pt`. Set `training.dataset_root` (the directory containing `meta/` and `data/`) and `training.resume_ckpt` to use other locations. The perceptual loss reads `metric_checkpoint/imagenet-vgg-verydeep-19.mat` from the LVSM directory. You can select another copy with `training.perceptual_weights_path`. [Upstream LVSM checkpoint](https://huggingface.co/coast01/LVSM/resolve/main/scene_encoder_decoder_256.pt?download=true)
 
 ## 2. Training
 
-Before training, you need to follow the instructions [here](https://docs.wandb.ai/guides/track/public-api-guide/#:~:text=You%20can%20generate%20an%20API,in%20the%20upper%20right%20corner.) to generate the Wandb key file for logging and save it in the `configs` folder as `api_keys.yaml`. You can use the `configs/api_keys_example.yaml` as a template.
+Choose a RoboTwin experiment from `configs/robotwin/` with `--config`. Each ablation inherits the common settings in that directory's `all.yaml`. Command-line overrides take precedence.
 
-The original training command:
+| Config | Training setup |
+| --- | --- |
+| `all.yaml` | Pretrained LVSM, RGB + semantic + edge supervision, six static and two wrist cameras |
+| `edge.yaml` | RGB + edge supervision |
+| `semantic.yaml` | RGB + semantic supervision |
+| `scratch.yaml` | All three supervision signals, random LVSM initialization on a fresh run |
+| `wo_waps.yaml` | All three supervision signals, with the six static cameras as the camera pool |
+
+For each training batch on each GPU, the trainer draws a total input count uniformly from `training.input_view_range` (1–6 inclusive). Every frame in that batch uses this count. Each frame shuffles its six static cameras. With `training.waps=true`, each wrist camera independently has a 50% chance of being placed before the static cameras and otherwise goes after them. The encoder sees the first cameras in this order up to the drawn count, including any wrists. The decoder reconstructs all eight cameras. The `wo_waps` ablation draws the same 1–6 input count from the six static cameras and reconstructs all six.
+
+The 16-GPU run uses two nodes with eight GPUs each, 16 frames per GPU and eight data workers per GPU. The global batch is 256. The learning rate warms up to `1e-4` over 2,000 optimizer updates and follows a cosine decay to zero at update 15,000. Every 1,000 optimizer updates, training saves a checkpoint under `experiments/checkpoints/<experiment>/`.
+
+Run `bash scripts/train_16gpu.sh` once on each node with the LVSM environment active. Set `NODE_RANK` to 0 on the first node and 1 on the second. Set `MASTER_ADDR` to the first node's address on both nodes and `MASTER_PORT` to their shared rendezvous port (default 29500). To select an ablation, set `LVSM_CONFIG` to its YAML path.
+
+W&B records the `VersaCamVLA` project offline in `wandb/offline-run-*/`. Run names include the experiment and its start date in Asia/Shanghai, for example `LVSM-all-2026-11-23`.
+
+For a single GPU, use the following command.
+
 ```bash
-torchrun --nproc_per_node 8 --nnodes 8 \
-    --rdzv_id 18635 --rdzv_backend c10d --rdzv_endpoint localhost:29502 \
-    train.py --config configs/LVSM_scene_decoder_only.yaml
+torchrun --standalone --nproc-per-node=1 train.py \
+    --config configs/robotwin/all.yaml \
+    training.batch_size_per_gpu=1
 ```
-The training will be distributed across 8 GPUs and 8 nodes with a total batch size of 512.
-`LVSM_scene_decoder_only.yaml` is the config file for the scene-level Decoder-Only LVSM model. You can also use `LVSM_scene_encoder_decoder.yaml` for the training of the scene-level Encoder-Decoder LVSM model.
 
-If you have limited resources, you can use the following command to train a smaller model with a smaller batch size:
-```bash
-torchrun --nproc_per_node 8 --nnodes 1 \
-    --rdzv_id 18635 --rdzv_backend c10d --rdzv_endpoint localhost:29502 \
-    train.py --config configs/LVSM_scene_decoder_only.yaml \
-    model.transformer.n_layer = 12 \
-    training.batch_size_per_gpu = 16
-
-```
-Here, we decrease the total batch size from 512 to 128, and the transformer layers from 24 to 12. You can also increase the patch-size from 8 to 16 for faster training with lower performance. 
-We have also discussed the efficient settings (single/two GPU training) in the paper.
-
+RoboTwin training uses xFormers FlashAttention 2 in the encoder and decoder. Each data worker prefetches up to two CPU batches. With `training.cuda_prefetch=true`, the loader pins host memory and the trainer copies one batch ahead on a separate CUDA stream. Set `training.cuda_prefetch=false` to compare step times at the same batch size.
 
 ## 3. Inference
 
-```bash
-torchrun --nproc_per_node 8 --nnodes 1 \
---rdzv_id 18635 --rdzv_backend c10d --rdzv_endpoint localhost:29506 \
-inference.py --config "configs/LVSM_scene_decoder_only.yaml" \
-training.dataset_path = "./preprocessed_data/test/full_list.txt" \
-training.batch_size_per_gpu = 4 \
-training.target_has_input =  false \
-training.num_views = 5 \
-training.square_crop = true \
-training.num_input_views = 2 \
-training.num_target_views = 3 \
-inference.if_inference = true \
-inference.compute_metrics = true \
-inference.render_video = true \
-inference_out_dir = ./experiments/evaluation/test
-```
-We use `./data/evaluation_index_re10k.json` to specify the input and target view indice. This json file is originally from [pixelSplat](https://github.com/dcharatan/pixelsplat). 
+Use the same config for inference. `inference.num_input_views` fixes the number of source views (three by default, two for `wo_waps`). Inference selects the latest numbered checkpoint from the experiment's directory and writes results to `inference.inference_out_dir`, which defaults to `experiments/evaluation/<experiment>/`. To evaluate a specific file, pass `training.checkpoint_dir=/path/to/checkpoint.pt`.
 
-After the inference, the code will generate a html file in the `inference_out_dir` folder. You can open the html file to view the results.
+```bash
+torchrun --standalone --nproc-per-node=1 inference.py \
+    --config configs/robotwin/all.yaml \
+    training.batch_size_per_gpu=1 \
+    inference.compute_metrics=true
+```
+
+With metrics enabled, the same directory also contains per-sample `metrics.json`, `summary.csv` and `average_metrics.txt` alongside the input images and ground-truth/prediction pairs. Set `inference.render_video=true` to export a video along an interpolated camera path.
 
 ## 4. Citation 
 

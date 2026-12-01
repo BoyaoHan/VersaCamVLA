@@ -1,0 +1,4 @@
+base_config: all.yaml
+experiment: edge
+training:
+  semantic_l2_loss_weight: 0.0

@@ -39,7 +39,7 @@ class ProcessData(nn.Module):
         """
         Args:
             c2w (torch.tensor): [b, v, 4, 4]
-            fxfycxcy (torch.tensor): [b, v, 4]
+            fxfycxcy (torch.tensor): [b, v, 4], in pixels of the ray grid
             h (int): height of the image
             w (int): width of the image
         Returns:
@@ -50,18 +50,9 @@ class ProcessData(nn.Module):
         b, v = c2w.size()[:2]
         c2w = c2w.reshape(b * v, 4, 4)
 
-        fx, fy, cx, cy = fxfycxcy[:,:, 0], fxfycxcy[:,:,  1], fxfycxcy[:,:,  2], fxfycxcy[:,:,  3]
-        h_orig = int(2 * cy.max().item())  # Original height (estimated from the intrinsic matrix)
-        w_orig = int(2 * cx.max().item())  # Original width (estimated from the intrinsic matrix)
         if h is None or w is None:
-            h, w = h_orig, w_orig
-
-        # in case the ray/image map has different resolution than the original image
-        if h_orig != h or w_orig != w:
-            fx = fx * w / w_orig
-            fy = fy * h / h_orig
-            cx = cx * w / w_orig
-            cy = cy * h / h_orig
+            h = int(2 * fxfycxcy[..., 3].max().item())
+            w = int(2 * fxfycxcy[..., 2].max().item())
 
         fxfycxcy = fxfycxcy.reshape(b * v, 4)
         y, x = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
@@ -90,66 +81,63 @@ class ProcessData(nn.Module):
                 - 'image' (torch.Tensor): Shape [b, v, c, h, w], optional for some target views
                 - 'fxfycxcy' (torch.Tensor): Shape [b, v, 4]
                 - 'c2w' (torch.Tensor): Shape [b, v, 4, 4]
-            target_has_input (bool): If True, target includes input views.
+            target_has_input (bool): RoboTwin reconstructs the full camera pool and expects True.
 
         Returns:
             tuple: (input_dict, target_dict), both as EasyDict objects.
 
         """
-        # randomize input views if dynamic_input_view_num is True and not in inference mode
-        if (self.config.training.get("dynamic_input_view_num", False) 
-            and (not self.config.inference.get("if_inference", False))):
-            self.config.training.num_input_views = np.random.randint(2, 5)
-        
-
-        input_dict, target_dict = {}, {}
-        # index = [] save for future use if we want to select specific views
-
-        num_target_views, num_views, bs = self.config.training.num_target_views, data_batch["c2w"].size(1), data_batch["image"].size(0)
-        assert num_target_views < num_views, f"We have {num_views} views, but we want to select {num_target_views} target views. This is more than the total number of views we have."
-        
-        # Decide the target view indices
-        if target_has_input: 
-            # Randomly sample target views across all views
-            index = torch.tensor([
-                random.sample(range(num_views), num_target_views)
-                for _ in range(bs)
-            ], dtype=torch.long, device=data_batch["image"].device) # [b, num_target_views]
+        images = data_batch["image"]
+        batch_size, num_views = images.shape[:2]
+        training = self.config.training
+        inference = getattr(self.config, "inference", {})
+        view_range = training.get("input_view_range")
+        if view_range is None and training.get("dynamic_input_view_num", False):
+            # Archived configs used 2 as the lower bound and the static camera count as the upper bound.
+            num_static = num_views - 2 if training.get("include_wrist_cameras", True) else num_views
+            view_range = (2, max(2, num_static))
+        counts = data_batch.get("source_view_count")
+        if counts is not None:
+            if counts.shape != (batch_size,) or counts.dtype != torch.long or ((counts < 1) | (counts > num_views)).any():
+                raise ValueError("source_view_count must contain one valid camera count per frame")
+            num_input = int(counts.max().item())
+        elif "num_input_views" in data_batch:
+            num_input = int(data_batch["num_input_views"][0].item())
+        elif view_range is not None and not inference.get("if_inference", False):
+            low, high = view_range
+            if not (type(low) is int and type(high) is int and 1 <= low <= high <= num_views):
+                raise ValueError(f"Expected integer input view bounds within [1, {num_views}], got {view_range}")
+            num_input = int(np.random.randint(low, high + 1))
         else:
-            assert (
-                self.config.training.num_input_views + num_target_views <= self.config.training.num_views
-            ), f"We have {self.config.training.num_views} views in total, but we want to select {self.config.training.num_input_views} input views and {num_target_views} target views. This is more than the total number of views we have."
-            
-            index = torch.tensor([
-                [self.config.training.num_views - 1 - j for j in range(num_target_views)]
-                for _ in range(bs)
-            ], dtype=torch.long, device=data_batch["image"].device)
-            index = torch.sort(index, dim=1).values # [b, num_target_views]
+            num_input = inference.get("num_input_views", training.get("num_input_views"))
+        if num_input is None or not 1 <= num_input <= num_views:
+            raise ValueError(f"Expected between 1 and {num_views} input views, got {num_input}")
 
+        if not target_has_input:
+            raise ValueError("RoboTwin uses every loaded camera as a reconstruction target")
+        target_indices = torch.tensor(
+            [random.sample(range(num_views), num_views) for _ in range(batch_size)],
+            dtype=torch.long, device=images.device,
+        )
 
+        rows = torch.arange(batch_size, device=images.device)[:, None]
+        source, target = edict(), edict()
+        if counts is not None:
+            source.view_counts = counts
+            slots = torch.arange(num_input, device=images.device)
+            input_indices = torch.minimum(slots, counts[:, None] - 1)
         for key, value in data_batch.items():
             if key == "scene_name":
-                input_dict[key] = value
-                target_dict[key] = value
+                source[key] = target[key] = value
                 continue
-            input_dict[key] = value[:, :self.config.training.num_input_views, ...]
-
-            to_expand_dim = value.shape[2:] # [b, v, (value dim)] -> [value dim], e.g. [c, h, w] or [4] or [4, 4]
-            expanded_index = index.view(index.shape[0], index.shape[1], *(1,) * len(to_expand_dim)).expand(-1, -1, *to_expand_dim)
-
-            # Don't have target image supervision 
-            if key == "image" and not has_target_image:                
+            if key in ("num_input_views", "source_view_count"):
                 continue
-            else:
-                target_dict[key] = torch.gather(value, dim=1, index=expanded_index)
-        
-        height, width = data_batch["image"].shape[3], data_batch["image"].shape[4]
-        input_dict["image_h_w"] = (height, width)
-        target_dict["image_h_w"] = (height, width)
+            source[key] = value[:, :num_input] if counts is None else value[rows, input_indices]
+            if key != "image" or has_target_image:
+                target[key] = value[rows, target_indices]
 
-        input_dict, target_dict = edict(input_dict), edict(target_dict)
-
-        return input_dict, target_dict
+        source.image_h_w = target.image_h_w = images.shape[-2:]
+        return source, target
 
 
     
@@ -164,7 +152,7 @@ class ProcessData(nn.Module):
                 - 'fxfycxcy' (torch.Tensor): Shape [b, v, 4]
                 - 'c2w' (torch.Tensor): Shape [b, v, 4, 4]
             has_target_image (bool): If True, target views have image supervision.
-            target_has_input (bool): If True, target views can be sampled from input views.
+            target_has_input (bool): RoboTwin reconstructs the full camera pool and expects True.
             compute_rays (bool): If True, compute ray_o and ray_d.
                 
         Returns:
@@ -189,5 +177,3 @@ class ProcessData(nn.Module):
 
         return input_dict, target_dict
 
-      
-      

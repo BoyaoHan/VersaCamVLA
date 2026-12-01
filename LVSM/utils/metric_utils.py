@@ -158,27 +158,63 @@ def export_results(
         if hasattr(result, "video_rendering"):
             _save_video(result.video_rendering[batch_idx], sample_dir)
 
+
+def _to_uint8_image(image_tensor: torch.Tensor) -> np.ndarray:
+    return (image_tensor.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
+
+
+def _build_comparison_grid_single(target_tensor: torch.Tensor, pred_tensor: torch.Tensor) -> np.ndarray:
+    """
+    Args:
+        target_tensor: [v, c, h, w]
+        pred_tensor: [v, c, h, w]
+    Returns:
+        np.ndarray: [h, v*(2*w), c], where each view is GT|Pred side-by-side
+    """
+    comparison = torch.cat((target_tensor, pred_tensor), dim=3).detach().cpu()
+    comparison = rearrange(comparison, "v c h w -> h (v w) c")
+    return _to_uint8_image(comparison)
+
+
+def _build_comparison_grid_batch(target_tensor: torch.Tensor, pred_tensor: torch.Tensor) -> np.ndarray:
+    """
+    Args:
+        target_tensor: [b, v, c, h, w]
+        pred_tensor: [b, v, c, h, w]
+    Returns:
+        np.ndarray: [(b*h), v*(2*w), c], where each view is GT|Pred side-by-side
+    """
+    comparison = torch.cat((target_tensor, pred_tensor), dim=4).detach().cpu()
+    comparison = rearrange(comparison, "b v c h w -> (b h) (v w) c")
+    return _to_uint8_image(comparison)
+
+
 def visualize_intermediate_results(out_dir, result):
     os.makedirs(out_dir, exist_ok=True)
 
     input, target = result.input, result.target
 
     if result.render is not None:
-        target_image = target.image
-        rendered_image = result.render
-        b, v, _, h, w = rendered_image.size()
-        rendered_image = rendered_image.reshape(b * v, -1, h, w)
-        target_image = target_image.reshape(b * v, -1, h, w)
-        visualized_image = torch.cat((target_image, rendered_image), dim=3).detach().cpu()
-        visualized_image = rearrange(visualized_image, "(b v) c h (m w) -> (b h) (v m w) c", v=v, m=2)
-        visualized_image = (visualized_image.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
-        
         uids = [target.index[b, 0, -1].item() for b in range(target.index.size(0))]
-
         uid_based_filename = f"{uids[0]:08}_{uids[-1]:08}"
-        Image.fromarray(visualized_image).save(
+
+        rgb_vis = _build_comparison_grid_batch(target.image, result.render)
+        Image.fromarray(rgb_vis).save(
             os.path.join(out_dir, f"supervision_{uid_based_filename}.jpg")
         )
+
+        if hasattr(target, "semantic_image") and hasattr(result, "render_semantic"):
+            semantic_vis = _build_comparison_grid_batch(target.semantic_image, result.render_semantic)
+            Image.fromarray(semantic_vis).save(
+                os.path.join(out_dir, f"supervision_semantic_{uid_based_filename}.jpg")
+            )
+
+        if hasattr(target, "edge_image") and hasattr(result, "render_edge"):
+            edge_vis = _build_comparison_grid_batch(target.edge_image, result.render_edge)
+            Image.fromarray(edge_vis).save(
+                os.path.join(out_dir, f"supervision_edge_{uid_based_filename}.jpg")
+            )
+
         with open(os.path.join(out_dir, f"uids.txt"), "w") as f:
             uids = "_".join([f"{uid:08}" for uid in uids])
             f.write(uids)
@@ -188,7 +224,11 @@ def visualize_intermediate_results(out_dir, result):
     
     # Create a grid of input images
     b, v, c, h, w = input.image.size()
-    input_images = input.image.reshape(b * v, c, h, w).detach().cpu()
+    images = input.image
+    if "view_counts" in input:
+        valid = torch.arange(v, device=images.device) < input.view_counts[:, None]
+        images = images * valid[:, :, None, None, None]
+    input_images = images.reshape(b * v, c, h, w).detach().cpu()
     input_grid = rearrange(input_images, "(b v) c h w -> (b h) (v w) c", v=v)
     input_grid = (input_grid.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
     
@@ -202,18 +242,34 @@ def _save_images(result, batch_idx, out_dir):
     """Save visualization images."""
     # Save input image
     input_img = result.input.image[batch_idx]
+    if "view_counts" in result.input:
+        input_img = input_img[:int(result.input.view_counts[batch_idx])]
     input_img = rearrange(input_img, "v c h w -> h (v w) c")
     input_img = (input_img.cpu().numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
     Image.fromarray(input_img).save(os.path.join(out_dir, "input.png"))
 
-    # Save GT vs prediction side-by-side
-    comparison = torch.cat(
-        (result.target.image[batch_idx], result.render[batch_idx]), 
-        dim=2
-    ).detach().cpu()
-    comparison = rearrange(comparison, "v c h w -> h (v w) c")
-    comparison = (comparison.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
-    Image.fromarray(comparison).save(os.path.join(out_dir, "gt_vs_pred.png"))
+    # Save GT vs prediction for RGB/semantic/edge separately.
+    rgb_comparison = _build_comparison_grid_single(
+        result.target.image[batch_idx],
+        result.render[batch_idx],
+    )
+    Image.fromarray(rgb_comparison).save(os.path.join(out_dir, "gt_vs_pred_rgb.png"))
+    # Keep legacy file name for backward compatibility.
+    Image.fromarray(rgb_comparison).save(os.path.join(out_dir, "gt_vs_pred.png"))
+
+    if hasattr(result.target, "semantic_image") and hasattr(result, "render_semantic"):
+        semantic_comparison = _build_comparison_grid_single(
+            result.target.semantic_image[batch_idx],
+            result.render_semantic[batch_idx],
+        )
+        Image.fromarray(semantic_comparison).save(os.path.join(out_dir, "gt_vs_pred_semantic.png"))
+
+    if hasattr(result.target, "edge_image") and hasattr(result, "render_edge"):
+        edge_comparison = _build_comparison_grid_single(
+            result.target.edge_image[batch_idx],
+            result.render_edge[batch_idx],
+        )
+        Image.fromarray(edge_comparison).save(os.path.join(out_dir, "gt_vs_pred_edge.png"))
     
 
 def _save_metrics(target, prediction, view_indices, out_dir, scene_name):

@@ -7,18 +7,17 @@ import torch.nn.functional as F
 from easydict import EasyDict as edict
 from torchvision.models import vgg19
 import scipy.io
-import os
 from pathlib import Path
 
 
 # the perception loss code is modified from https://github.com/zhengqili/Crowdsampling-the-Plenoptic-Function/blob/f5216f312cf82d77f8d20454b5eeb3930324630a/models/networks.py#L1478
 # and some parts are based on https://github.com/arthurhero/Long-LRM/blob/main/model/loss.py
 class PerceptualLoss(nn.Module):
-    def __init__(self, device="cpu"):
+    def __init__(self, device="cpu", weights_path=None):
         super().__init__()
         self.device = device
         self.vgg = self._build_vgg()
-        self._load_weights()
+        self._load_weights(weights_path)
         self._setup_feature_blocks()
         
     def _build_vgg(self):
@@ -31,17 +30,19 @@ class PerceptualLoss(nn.Module):
         
         return model.to(self.device).eval()
     
-    def _load_weights(self):
-        """Load pre-trained VGG weights. """
-        weight_file = Path("./metric_checkpoint/imagenet-vgg-verydeep-19.mat")
-        weight_file.parent.mkdir(exist_ok=True, parents=True)
-        
-        if torch.distributed.get_rank() == 0:
-            # Download weights if needed
-            if not weight_file.exists():
-                os.system(f'wget https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat -O {weight_file}')
-        torch.distributed.barrier()
-        
+    def _load_weights(self, weights_path):
+        weight_file = Path(weights_path or "./metric_checkpoint/imagenet-vgg-verydeep-19.mat").expanduser()
+        if weights_path is not None and not weight_file.is_file():
+            raise FileNotFoundError(f"Missing VGG perceptual weights: {weight_file}")
+        distributed = torch.distributed.is_initialized()
+        if (not distributed or torch.distributed.get_rank() == 0) and not weight_file.is_file():
+            weight_file.parent.mkdir(exist_ok=True, parents=True)
+            torch.hub.download_url_to_file(
+                "https://www.vlfeat.org/matconvnet/models/imagenet-vgg-verydeep-19.mat", str(weight_file),
+            )
+        if distributed:
+            torch.distributed.barrier()
+
         # Load MatConvNet weights
         vgg_data = scipy.io.loadmat(weight_file)
         vgg_layers = vgg_data["layers"][0]
@@ -131,7 +132,9 @@ class LossComputer(nn.Module):
             if torch.distributed.get_rank() != 0:
                 self.lpips_loss_module = self._init_frozen_module(lpips.LPIPS(net="vgg"))
         if self.config.training.perceptual_loss_weight > 0.0:
-            self.perceptual_loss_module = self._init_frozen_module(PerceptualLoss())
+            self.perceptual_loss_module = self._init_frozen_module(
+                PerceptualLoss(weights_path=config.training.get("perceptual_weights_path"))
+            )
 
     def _init_frozen_module(self, module):
         """Helper method to initialize and freeze a module's parameters."""

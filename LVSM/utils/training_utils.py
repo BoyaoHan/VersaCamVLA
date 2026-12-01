@@ -21,6 +21,44 @@ def print_rank0(*args, **kwargs):
         print(*args, **kwargs)
 
 
+def iter_device_batches(loader, device, *, cuda_prefetch=False):
+    """Move LVSM's tensor fields to the device and pass through scene metadata."""
+    cuda_prefetch = cuda_prefetch and torch.device(device).type == "cuda"
+
+    def transfer(batch):
+        return {
+            key: value.to(device, non_blocking=cuda_prefetch) if isinstance(value, torch.Tensor) else value
+            for key, value in batch.items()
+        }
+
+    if not cuda_prefetch:
+        for batch in loader:
+            yield transfer(batch)
+        return
+
+    batches = iter(loader)
+    copy_stream = torch.cuda.Stream(device=device)
+
+    def preload():
+        host_batch = next(batches, None)
+        if host_batch is None:
+            return None
+        with torch.cuda.stream(copy_stream):
+            return transfer(host_batch)
+
+    next_batch = preload()
+    while next_batch is not None:
+        compute_stream = torch.cuda.current_stream(device)
+        # Wait for this batch's copy before queuing the next copy on the same stream.
+        compute_stream.wait_stream(copy_stream)
+        batch = next_batch
+        for value in batch.values():
+            if isinstance(value, torch.Tensor):
+                value.record_stream(compute_stream)
+        next_batch = preload()
+        yield batch
+
+
 def format_number(num):
     if num >= 1_000_000_000:
         return f"{num / 1_000_000_000:.2f}B"

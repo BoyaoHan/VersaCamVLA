@@ -11,6 +11,10 @@ from utils.metric_utils import export_results, summarize_evaluation
 
 # Load config and read(override) arguments from CLI
 config = init_config()
+config.inference.if_inference = True
+out_dir = config.inference.get("inference_out_dir")
+if not out_dir:
+    raise ValueError("Set inference.inference_out_dir to the evaluation output directory")
 
 os.environ["OMP_NUM_THREADS"] = str(config.training.get("num_threads", 1))
 
@@ -31,8 +35,7 @@ amp_dtype_mapping = {
 
 
 # Load data
-dataset_name = config.training.get("dataset_name", "data.dataset.Dataset")
-module, class_name = dataset_name.rsplit(".", 1)
+module, class_name = config.training.dataset_name.rsplit(".", 1)
 Dataset = importlib.import_module(module).__dict__[class_name]
 dataset = Dataset(config)
 
@@ -63,7 +66,7 @@ model.module.load_ckpt(config.training.checkpoint_dir)
 
 
 if ddp_info.is_main_process:  
-    print(f"Running inference; save results to: {config.inference_out_dir}")
+    print(f"Running inference; save results to: {out_dir}")
     # avoid multiple processes downloading LPIPS at the same time
     import lpips
     # Suppress the warning by setting weights_only=True
@@ -86,16 +89,14 @@ with torch.no_grad(), torch.autocast(
         result = model(batch)
         if config.inference.get("render_video", False):
             result= model.module.render_video(result, **config.inference.render_video_config)
-        export_results(result, config.inference_out_dir, compute_metrics=config.inference.get("compute_metrics"))
+        export_results(result, out_dir, compute_metrics=config.inference.get("compute_metrics"))
     torch.cuda.empty_cache()
 
 
 dist.barrier()
 
 if ddp_info.is_main_process and config.inference.get("compute_metrics", False):
-    summarize_evaluation(config.inference_out_dir)
-    if config.inference.get("generate_website", True):
-        os.system(f"python generate_html.py {config.inference_out_dir}")
+    summarize_evaluation(out_dir)
 dist.barrier()
 dist.destroy_process_group()
 exit(0)

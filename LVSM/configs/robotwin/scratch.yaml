@@ -1,0 +1,5 @@
+base_config: all.yaml
+experiment: scratch
+training:
+  resume_ckpt: ''
+  reset_training_state: false

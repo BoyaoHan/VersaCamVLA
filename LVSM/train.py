@@ -1,7 +1,8 @@
 # Copyright (c) 2025 Haian Jin. Created for the LVSM project (ICLR 2025).
-
-import importlib
 import os
+from contextlib import nullcontext
+import importlib
+import math
 import time
 import wandb
 import torch
@@ -11,7 +12,9 @@ from torch.utils.data import DataLoader, DistributedSampler
 import torch.distributed as dist
 from setup import init_config, init_distributed, init_wandb_and_backup
 from utils.metric_utils import visualize_intermediate_results
-from utils.training_utils import create_optimizer, create_lr_scheduler, auto_resume_job, print_rank0
+from utils.training_utils import (
+    create_optimizer, create_lr_scheduler, auto_resume_job, iter_device_batches, print_rank0,
+)
 
 
 # Load config and read(override) arguments from CLI
@@ -40,25 +43,25 @@ amp_dtype_mapping = {
 }
 
 # Load dataset
-dataset_name = config.training.get("dataset_name", "data.dataset.Dataset")
-module, class_name = dataset_name.rsplit(".", 1)
+module, class_name = config.training.dataset_name.rsplit(".", 1)
 Dataset = importlib.import_module(module).__dict__[class_name]
 dataset = Dataset(config)
 batch_size_per_gpu = config.training.batch_size_per_gpu
 
+cuda_prefetch = config.training.get("cuda_prefetch", False)
 datasampler = DistributedSampler(dataset)
 dataloader = DataLoader(
     dataset,
     batch_size=batch_size_per_gpu,
     shuffle=False,
     num_workers=config.training.num_workers,
-    persistent_workers=True,
-    pin_memory=False,
+    persistent_workers=config.training.num_workers > 0,
+    pin_memory=cuda_prefetch,
     drop_last=True,
-    prefetch_factor=config.training.prefetch_factor,
+    prefetch_factor=config.training.prefetch_factor if config.training.num_workers else None,
     sampler=datasampler,
 )
-dataloader_iter = iter(dataloader)
+dataloader_iter = iter_device_batches(iter(dataloader), ddp_info.device, cuda_prefetch=cuda_prefetch)
 
 total_train_steps = config.training.train_steps
 grad_accum_steps = config.training.grad_accum_steps
@@ -97,13 +100,13 @@ if config.training.get("resume_ckpt", "") != "":
 else:
     ckpt_load_path = config.training.checkpoint_dir
 reset_training_state = config.training.get("reset_training_state", False)
-optimizer, lr_scheduler, cur_train_step, cur_param_update_step = auto_resume_job(
-    ckpt_load_path,
-    model,
-    optimizer,
-    lr_scheduler,
-    reset_training_state,
-)
+if reset_training_state and config.training.get("initialize_from_backbone", False):
+    model.module.initialize_backbone(config.training.get("resume_ckpt"))
+    cur_train_step = cur_param_update_step = 0
+else:
+    optimizer, lr_scheduler, cur_train_step, cur_param_update_step = auto_resume_job(
+        ckpt_load_path, model, optimizer, lr_scheduler, reset_training_state,
+    )
 
 
 enable_grad_scaler = config.training.use_amp and config.training.amp_dtype == "fp16"
@@ -114,93 +117,60 @@ dist.barrier()
 start_train_step = cur_train_step
 model.train()
 
-while cur_train_step <= total_train_steps:
+while cur_param_update_step < total_param_update_steps:
     tic = time.time()
     cur_epoch = int(cur_train_step * (total_batch_size / grad_accum_steps) // len(dataset) )
     try:
-        # if start_train_step == cur_train_step:
-        #     print(f"Current Rank {ddp_info.local_rank} Restarting training from step {cur_train_step}. Resetting dataloader epoch to {cur_epoch}; might take a while...")
-        #     datasampler.set_epoch(cur_epoch)
-        #     dataloader_iter = iter(dataloader)
-        data = next(dataloader_iter)
+        batch = next(dataloader_iter)
     except StopIteration:
         print(f"Current Rank {ddp_info.local_rank} Ran out of data. Resetting dataloader epoch to {cur_epoch}; might take a while...")
         datasampler.set_epoch(cur_epoch)
-        dataloader_iter = iter(dataloader)
-        data = next(dataloader_iter)
+        dataloader_iter = iter_device_batches(iter(dataloader), ddp_info.device, cuda_prefetch=cuda_prefetch)
+        batch = next(dataloader_iter)
 
-    batch = {k: v.to(ddp_info.device) if type(v) == torch.Tensor else v for k, v in data.items()}
-
-
-    with torch.autocast(
-        enabled=config.training.use_amp,
-        device_type="cuda",
-        dtype=amp_dtype_mapping[config.training.amp_dtype],
-    ):
-        ret_dict = model(batch)
-
-    update_grads = (cur_train_step + 1) % grad_accum_steps == 0 or cur_train_step == total_train_steps
-    if update_grads:
-        with model.no_sync(): # no sync grads for efficiency
-            scaler.scale(ret_dict.loss_metrics.loss / grad_accum_steps).backward()
-    else:
-        scaler.scale(ret_dict.loss_metrics.loss / grad_accum_steps).backward()
+    update_grads = (cur_train_step + 1) % grad_accum_steps == 0
+    with (nullcontext() if update_grads else model.no_sync()):
+        with torch.autocast(
+            enabled=config.training.use_amp, device_type="cuda", dtype=amp_dtype_mapping[config.training.amp_dtype],
+        ):
+            ret_dict = model(batch)
+            loss = ret_dict.loss_metrics.loss / grad_accum_steps
+        finite = torch.isfinite(loss.detach()).int()
+        dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+        if not finite.item():
+            raise FloatingPointError(f"Nonfinite loss at microbatch {cur_train_step}")
+        scaler.scale(loss).backward()
     cur_train_step += 1
 
     export_inter_results = ((cur_train_step-1) == start_train_step) or (cur_train_step % config.training.vis_every == 0)
 
+    total_grad_norm = None
+    checkpoint_due = False
     if update_grads:
-        skip_optimizer_step = False
-        # Skip optimizer step if loss is NaN or Inf
-        if torch.isnan(ret_dict.loss_metrics.loss) or torch.isinf(ret_dict.loss_metrics.loss):
-            print(f"NaN or Inf loss detected, skip this iteration")
-            skip_optimizer_step = True
-            ret_dict.loss_metrics.loss.data = torch.zeros_like(ret_dict.loss_metrics.loss)
-
-        total_grad_norm = None
-        # Check gradient norm and update optimizer if everything is fine
-        if not skip_optimizer_step:
-            # Unscales the gradients
-            scaler.unscale_(optimizer) 
-            # For all gradients, we safely change the NaN -> 0., inf -> 1e-6, -inf -> 1e-6.
-            with torch.no_grad():
-                for n, p in optimized_param_dict.items():
-                    if p.requires_grad and (p.grad is not None):
-                        p.grad.nan_to_num_(nan=0.0, posinf=1e-6, neginf=-1e-6)
-        
-            # visualize the grad norm of each layer of our transformer (FOR DEBUG)
-            if ddp_info.is_main_process and config.training.get("log_grad_norm_details", False):
-                grad_norms = {}  # Dictionary to store norms per layer
-                for name, param in model.named_parameters():
-                    if param.grad is not None:  # Some parameters might not have gradients
-                        grad_norms[name] = param.grad.detach().norm().item()  # Detach for safety
-                for layer_name, grad_norm in grad_norms.items():
-                    wandb.log({"grad_norm_details/" + layer_name: grad_norm}, step=cur_train_step)
-
-            total_grad_norm = 0.0
-            if config.training.grad_clip_norm > 0:
-                total_grad_norm = torch.nn.utils.clip_grad_norm_(optim_param_list, max_norm=config.training.grad_clip_norm).item()
-
-                if total_grad_norm > config.training.grad_clip_norm * 2.0:
-                    print(f"WARNING: step {cur_train_step} grad norm too large {total_grad_norm} > {config.training.grad_clip_norm * 2.0}")
-
-                allowed_gradnorm = config.training.grad_clip_norm * config.training.get("allowed_gradnorm_factor", 5)
-                if total_grad_norm > allowed_gradnorm:
-                    skip_optimizer_step = True
-                    print(f"WARNING: step {cur_train_step} grad norm too large {total_grad_norm} > {allowed_gradnorm}, skipping optimizer step")
-
-                # show grad norm in wandb if it's too large
-                display_grad_norm = total_grad_norm > config.training.grad_clip_norm * 2.0 or total_grad_norm > allowed_gradnorm
-                if display_grad_norm and ddp_info.is_main_process:
-                    wandb.log({"grad_norm": total_grad_norm}, step=cur_train_step)
-
-            # since skip flag may be updated because of grad norm, we check it again
-            if not skip_optimizer_step:
-                scaler.step(optimizer)
-                cur_param_update_step += 1
-
+        scaler.unscale_(optimizer)
+        clip_norm = config.training.grad_clip_norm
+        total_grad_norm = torch.nn.utils.clip_grad_norm_(optim_param_list, clip_norm if clip_norm > 0 else float("inf")).item()
+        finite_grad = math.isfinite(total_grad_norm)
+        if not finite_grad and not scaler.is_enabled():
+            raise FloatingPointError(f"Nonfinite gradients at microbatch {cur_train_step}")
+        factor = config.training.get("allowed_gradnorm_factor", 5)
+        too_large = factor is not None and clip_norm > 0 and total_grad_norm > clip_norm * factor
+        if config.training.get("log_grad_norm_details", False) and ddp_info.is_main_process:
+            wandb.log({
+                f"grad_norm_details/{name}": param.grad.detach().norm().item()
+                for name, param in model.named_parameters() if param.grad is not None
+            }, step=cur_train_step)
+        if too_large:
+            print_rank0(f"Skipping microbatch {cur_train_step} with gradient norm {total_grad_norm}")
+        if finite_grad and not too_large:
+            scaler.step(optimizer)
+            cur_param_update_step += 1
+            lr_scheduler.step()
+            checkpoint_due = (
+                cur_param_update_step % config.training.checkpoint_every == 0
+                or cur_param_update_step == total_param_update_steps
+            )
         scaler.update()
-        lr_scheduler.step()
         optimizer.zero_grad(set_to_none=True)
 
     # log and save checkpoint
@@ -235,7 +205,7 @@ while cur_train_step <= total_train_steps:
             )
 
         # save checkpoint
-        if (cur_train_step % config.training.checkpoint_every == 0) or (cur_train_step == total_train_steps):
+        if checkpoint_due:
             if isinstance(model, DDP):
                 model_weights = model.module.state_dict()
             else:

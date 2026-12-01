@@ -1,11 +1,13 @@
 # Copyright (c) 2025 Haian Jin. Created for the LVSM project (ICLR 2025).
 
 import os
+import copy
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from easydict import EasyDict as edict
 from einops.layers.torch import Rearrange
-from einops import rearrange, repeat
+from einops import rearrange
 import traceback
 from utils import camera_utils, data_utils
 from .transformer import QK_Norm_TransformerBlock, init_weights
@@ -61,17 +63,33 @@ class Images2LatentScene(nn.Module):
             d_model = self.config.model.transformer.d
         )
         
-        # Image token decoder (decode image tokens into pixels)
-        self.image_token_decoder = nn.Sequential(
+        # Image token decoders: copy one initialized MLP into RGB / semantic / mask branches.
+        base_image_decoder = self._create_image_token_decoder()
+        self.rgb_token_decoder = base_image_decoder
+        if self.config.training.get("initialize_from_backbone", False):
+            self.semantic_token_decoder = self._create_image_token_decoder()
+            self.edge_token_decoder = self._create_image_token_decoder()
+        else:
+            self.semantic_token_decoder = copy.deepcopy(base_image_decoder)
+            self.edge_token_decoder = copy.deepcopy(base_image_decoder)
+
+    @property
+    def image_token_decoder(self):
+        # Backward compatible alias for legacy call sites.
+        return self.rgb_token_decoder
+
+    def _create_image_token_decoder(self):
+        decoder = nn.Sequential(
             nn.LayerNorm(self.config.model.transformer.d, bias=False),
             nn.Linear(
                 self.config.model.transformer.d,
                 (self.config.model.target_pose_tokenizer.patch_size**2) * 3,
                 bias=False,
             ),
-            nn.Sigmoid()
+            nn.Sigmoid(),
         )
-        self.image_token_decoder.apply(init_weights)
+        decoder.apply(init_weights)
+        return decoder
 
 
     def _init_transformer(self):
@@ -137,6 +155,59 @@ class Images2LatentScene(nn.Module):
         """Override the train method to keep the loss computer in eval mode"""
         super().train(mode)
         self.loss_computer.eval()
+        return self
+
+    def initialize_backbone(self, path):
+        """Appendix C.2 warm-starts the scene backbone and randomly initializes the three heads."""
+        if not path or not os.path.isfile(path):
+            raise FileNotFoundError(f"Set training.resume_ckpt to the pretrained LVSM checkpoint (got {path!r})")
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        state = {key.removeprefix("module."): value for key, value in checkpoint.get("model", checkpoint).items()}
+        prefixes = ("image_tokenizer.", "target_pose_tokenizer.", "transformer_")
+        expected = [key for key in self.state_dict() if key == "n_light_field_latent" or key.startswith(prefixes)]
+        missing = set(expected) - state.keys()
+        if missing:
+            raise ValueError(f"Missing pretrained backbone weights: {sorted(missing)}")
+        self.load_state_dict({key: state[key] for key in expected}, strict=False)
+
+    def _copy_decoder_weights(self, state_dict, src_prefix, dst_prefix):
+        src_keys = [k for k in state_dict.keys() if k.startswith(src_prefix)]
+        for src_key in src_keys:
+            suffix = src_key[len(src_prefix):]
+            dst_key = dst_prefix + suffix
+            if dst_key not in state_dict:
+                src_value = state_dict[src_key]
+                if torch.is_tensor(src_value):
+                    state_dict[dst_key] = src_value.clone()
+                else:
+                    state_dict[dst_key] = copy.deepcopy(src_value)
+
+    def _expand_legacy_decoder_state_dict(self, state_dict):
+        state_dict = dict(state_dict)
+        has_rgb = any(k.startswith("rgb_token_decoder.") for k in state_dict.keys())
+        has_semantic = any(k.startswith("semantic_token_decoder.") for k in state_dict.keys())
+        has_edge = any(k.startswith("edge_token_decoder.") for k in state_dict.keys())
+        has_legacy = any(k.startswith("image_token_decoder.") for k in state_dict.keys())
+
+        # Legacy checkpoint: only one decoder named image_token_decoder.
+        if has_legacy and not has_rgb:
+            self._copy_decoder_weights(state_dict, "image_token_decoder.", "rgb_token_decoder.")
+            has_rgb = True
+            legacy_keys = [k for k in state_dict.keys() if k.startswith("image_token_decoder.")]
+            for legacy_key in legacy_keys:
+                state_dict.pop(legacy_key, None)
+
+        # Initialize missing branches from RGB decoder weights.
+        if has_rgb and not has_semantic:
+            self._copy_decoder_weights(state_dict, "rgb_token_decoder.", "semantic_token_decoder.")
+        if has_rgb and not has_edge:
+            self._copy_decoder_weights(state_dict, "rgb_token_decoder.", "edge_token_decoder.")
+
+        return state_dict
+
+    def load_state_dict(self, state_dict, strict=True):
+        state_dict = self._expand_legacy_decoder_state_dict(state_dict)
+        return super().load_state_dict(state_dict, strict=strict)
 
 
     
@@ -216,82 +287,158 @@ class Images2LatentScene(nn.Module):
             return pose_cond
         else:
             return torch.cat([images * 2.0 - 1.0, pose_cond], dim=2)
-    
-    
-    def forward(self, data_batch, has_target_image=True):
 
-        input, target = self.process_data(data_batch, has_target_image=has_target_image, target_has_input = self.config.training.target_has_input, compute_rays=True)
-        checkpoint_every = self.config.training.grad_checkpoint_every
-        n_latent_vectors = self.config.model.transformer.n_latent_vectors
-        # Process input images
-        posed_input_images = self.get_posed_input(
-            images=input.image, ray_o=input.ray_o, ray_d=input.ray_d
+    def _decode_single_branch(self, image_tokens, decoder, height, width):
+        patch_size = self.config.model.target_pose_tokenizer.patch_size
+        rendered = decoder(image_tokens.to(torch.float32))
+        rendered = rearrange(
+            rendered,
+            "b (hh ww) (p1 p2 c) -> b c (hh p1) (ww p2)",
+            hh=height // patch_size,
+            ww=width // patch_size,
+            p1=patch_size,
+            p2=patch_size,
+            c=3,
         )
-        b, v_input, c, h, w = posed_input_images.size()
+        return rendered
 
-        input_img_tokens = self.image_tokenizer(posed_input_images)  # [b*v, n_patches, d]
+    def _decode_target_views_per_view(
+        self,
+        latent_tokens,
+        target_pose_cond,
+        height,
+        width,
+        gradient_checkpoint,
+        checkpoint_every,
+    ):
+        _, v_target, _, _, _ = target_pose_cond.size()
+        all_rgb_rendered = []
+        all_semantic_rendered = []
+        all_edge_rendered = []
 
-        _, n_patches, d = input_img_tokens.size()  # [b*v, n_patches, d]
-        input_img_tokens = input_img_tokens.reshape(b, v_input * n_patches, d)  # [b, v*n_patches, d]
-        
-        latent_vector_tokens = self.n_light_field_latent.expand(b, -1, -1) # [b, n_latent_vectors, d]
-     
-        encoder_input_tokens = torch.cat((latent_vector_tokens, input_img_tokens), dim=1) # [b, n_latent_vectors + v*n_patches, d]
+        for v_idx in range(v_target):
+            single_pose_cond = target_pose_cond[:, v_idx : v_idx + 1]
+            single_pose_tokens = self.target_pose_tokenizer(single_pose_cond)
+            decoder_input_tokens = torch.cat((single_pose_tokens, latent_tokens), dim=1)
+            decoder_input_tokens = self.transformer_input_layernorm_decoder(decoder_input_tokens)
 
-        intermediate_tokens = self.pass_layers(self.transformer_encoder, encoder_input_tokens, gradient_checkpoint=True, checkpoint_every=checkpoint_every)
+            transformer_output_tokens = self.pass_layers(
+                self.transformer_decoder,
+                decoder_input_tokens,
+                gradient_checkpoint=gradient_checkpoint,
+                checkpoint_every=checkpoint_every,
+            )
 
-        latent_tokens, input_img_tokens = intermediate_tokens.split(
-            [self.config.model.transformer.n_latent_vectors, v_input * n_patches], dim=1
-        ) # [b, n_latent_vectors, d], [b, v*n_patches, d]
-                
-        
-        target_pose_cond= self.get_posed_input(ray_o=target.ray_o, ray_d=target.ray_d)
-        b, v_target, c, h, w = target_pose_cond.size()
-        repeated_latent_tokens = repeat(
-                                latent_tokens,
-                                'b nl d -> (b v_target) nl d', 
-                                v_target=v_target) 
+            n_patches = single_pose_tokens.shape[1]
+            n_latent_vectors = latent_tokens.shape[1]
+            target_image_tokens, _ = transformer_output_tokens.split(
+                [n_patches, n_latent_vectors], dim=1
+            )
 
-        target_pose_tokens = self.target_pose_tokenizer(target_pose_cond) # [b*v_target, n_patches, d]
-        
-        decoder_input_tokens = torch.cat((target_pose_tokens, repeated_latent_tokens), dim=1) # [b*v_target, n_latent_vectors + n_patches, d]
-        decoder_input_tokens = self.transformer_input_layernorm_decoder(decoder_input_tokens)
+            all_rgb_rendered.append(
+                self._decode_single_branch(
+                    target_image_tokens, self.rgb_token_decoder, height, width
+                )
+            )
+            all_semantic_rendered.append(
+                self._decode_single_branch(
+                    target_image_tokens, self.semantic_token_decoder, height, width
+                )
+            )
+            all_edge_rendered.append(
+                self._decode_single_branch(
+                    target_image_tokens, self.edge_token_decoder, height, width
+                )
+            )
 
-        transformer_output_tokens = self.pass_layers(self.transformer_decoder, decoder_input_tokens, gradient_checkpoint=True, checkpoint_every=checkpoint_every)
+        rendered_rgb = torch.stack(all_rgb_rendered, dim=1)
+        rendered_semantic = torch.stack(all_semantic_rendered, dim=1)
+        rendered_edge = torch.stack(all_edge_rendered, dim=1)
+        return rendered_rgb, rendered_semantic, rendered_edge
 
-        # Discard the latent tokens
-        target_image_tokens, _ = transformer_output_tokens.split(
-            [n_patches, n_latent_vectors], dim=1
-        ) # [b*v_target, n_patches, d], [b*v_target, n_latent_vectors, d]
+    def encode(self, source, *, gradient_checkpoint=False):
+        """Encode valid source cameras with the same Transformer weights for every view count."""
+        posed = self.get_posed_input(images=source.image, ray_o=source.ray_o, ray_d=source.ray_d)
 
-        # [b*v_target, n_patches, p*p*3]
-        rendered_images = self.image_token_decoder(target_image_tokens)
-        
+        def encode_group(images):
+            batch = images.shape[0]
+            patches = self.image_tokenizer(images).reshape(batch, -1, self.n_light_field_latent.shape[-1])
+            queries = self.n_light_field_latent.expand(batch, -1, -1)
+            encoded = self.pass_layers(
+                self.transformer_encoder, torch.cat((queries, patches), dim=1),
+                gradient_checkpoint=gradient_checkpoint, checkpoint_every=self.config.training.grad_checkpoint_every,
+            )
+            return encoded[:, :queries.shape[1]]
+
+        counts = source.get("view_counts")
+        if counts is None:
+            return encode_group(posed)
+        # Grouping by true length keeps padded cameras out of every attention layer.
+        rows, outputs = [], []
+        for count in counts.unique().tolist():
+            group = (counts == count).nonzero(as_tuple=True)[0]
+            rows.append(group)
+            outputs.append(encode_group(posed[group, :count]))
+        return torch.cat(outputs)[torch.cat(rows).argsort()]
+
+    def forward(self, data_batch, has_target_image=True):
+        source, target = self.process_data(
+            data_batch, has_target_image=has_target_image,
+            target_has_input=self.config.training.get("target_has_input", True), compute_rays=True,
+        )
+        checkpoint_every = self.config.training.grad_checkpoint_every
+        checkpointing = self.training and torch.is_grad_enabled()
+        latent_tokens = self.encode(source, gradient_checkpoint=checkpointing)
+        target_pose_cond = self.get_posed_input(ray_o=target.ray_o, ray_d=target.ray_d)
         height, width = target.image_h_w
 
-        patch_size = self.config.model.target_pose_tokenizer.patch_size
-        rendered_images = rearrange(
-            rendered_images, "(b v) (h w) (p1 p2 c) -> b v c (h p1) (w p2)",
-            v=v_target,
-            h=height // patch_size, 
-            w=width // patch_size, 
-            p1=patch_size, 
-            p2=patch_size, 
-            c=3
+        rendered_images, rendered_semantic_images, rendered_edge_images = self._decode_target_views_per_view(
+            latent_tokens=latent_tokens,
+            target_pose_cond=target_pose_cond,
+            height=height,
+            width=width,
+            gradient_checkpoint=checkpointing,
+            checkpoint_every=checkpoint_every,
         )
         if has_target_image:
             loss_metrics = self.loss_computer(
                 rendered_images,
                 target.image
             )
+            semantic_l2_loss = torch.tensor(0.0, device=rendered_images.device)
+            semantic_psnr = torch.tensor(0.0, device=rendered_images.device)
+            edge_l2_loss = torch.tensor(0.0, device=rendered_images.device)
+            edge_psnr = torch.tensor(0.0, device=rendered_images.device)
+            semantic_l2_weight = self.config.training.get("semantic_l2_loss_weight", 1.0)
+            edge_l2_weight = self.config.training.get("edge_l2_loss_weight", 1.0)
+
+            if hasattr(target, "semantic_image"):
+                semantic_l2_loss = F.mse_loss(rendered_semantic_images, target.semantic_image)
+                semantic_psnr = -10.0 * torch.log10(torch.clamp(semantic_l2_loss, min=1e-8))
+
+            if hasattr(target, "edge_image"):
+                edge_l2_loss = F.mse_loss(rendered_edge_images, target.edge_image)
+                edge_psnr = -10.0 * torch.log10(torch.clamp(edge_l2_loss, min=1e-8))
+
+            loss_metrics.loss = (
+                loss_metrics.loss
+                + semantic_l2_weight * semantic_l2_loss
+                + edge_l2_weight * edge_l2_loss
+            )
+            loss_metrics.semantic_l2_loss = semantic_l2_loss
+            loss_metrics.edge_l2_loss = edge_l2_loss
+            loss_metrics.semantic_psnr = semantic_psnr
+            loss_metrics.edge_psnr = edge_psnr
         else:
             loss_metrics = None
 
         result = edict(
-            input=input,
+            input=source,
             target=target,
             loss_metrics=loss_metrics,
-            render=rendered_images        
+            render=rendered_images,
+            render_semantic=rendered_semantic_images,
+            render_edge=rendered_edge_images,
             )
         
         return result
@@ -314,29 +461,13 @@ class Images2LatentScene(nn.Module):
         """
     
         if data_batch.input is None:
-            input, target = self.process_data(data_batch, has_target_image=False, target_has_input=self.config.training.target_has_input, compute_rays=True)
+            input, target = self.process_data(data_batch, has_target_image=False, target_has_input=self.config.training.get("target_has_input", True), compute_rays=True)
             data_batch = edict(input=input, target=target)
         else:
             input, target = data_batch.input, data_batch.target
         
-        # Prepare input tokens; [b, v, 3+6, h, w]
-        posed_images = self.get_posed_input(
-            images=input.image, ray_o=input.ray_o, ray_d=input.ray_d
-        )
-        bs, v_input, c, h, w = posed_images.size()
-
-        input_img_tokens = self.image_tokenizer(posed_images)  # [b*v_input, n_patches, d]
-        _, n_patches, d = input_img_tokens.size()  # [b*v_input, n_patches, d]
-        input_img_tokens = input_img_tokens.reshape(bs, v_input * n_patches, d)  # [b, v_input*n_patches, d]
-
-        latent_vector_tokens = self.n_light_field_latent.expand(bs, -1, -1) # [b, n_latent_vectors, d]
-        encoder_input_tokens = torch.cat((latent_vector_tokens, input_img_tokens), dim=1) # [b, n_latent_vectors + v*n_patches, d]
-
-        # Process through encoder
-        intermediate_tokens = self.pass_layers(self.transformer_encoder, encoder_input_tokens, gradient_checkpoint=False)
-        latent_tokens, _ = intermediate_tokens.split(
-            [self.config.model.transformer.n_latent_vectors, v_input * n_patches], dim=1
-        ) # [b, n_latent_vectors, d]
+        latent_tokens = self.encode(input)
+        h, w = input.image_h_w
 
         if traj_type == "interpolate":
             c2ws = input.c2w # [b, v, 4, 4]
@@ -351,7 +482,7 @@ class Images2LatentScene(nn.Module):
             intrinsics[:, :,  1, 2] = fxfycxcy[:, :, 3]
 
             # Loop video if requested
-            if loop_video:
+            if loop_video or c2ws.shape[1] == 1:
                 c2ws = torch.cat([c2ws, c2ws[:, [0], :]], dim=1)
                 intrinsics = torch.cat([intrinsics, intrinsics[:, [0], :]], dim=1)
 
@@ -389,63 +520,16 @@ class Images2LatentScene(nn.Module):
             ray_d=rendering_ray_d.to(input.image.device)
         )
                 
-        _, num_views, c, h, w = target_pose_cond.size()
-    
-        target_pose_tokens = self.target_pose_tokenizer(target_pose_cond) # [bs*v_target, n_patches, d]
-        _, n_patches, d = target_pose_tokens.size()  # [b*v_target, n_patches, d]
-        target_pose_tokens = target_pose_tokens.reshape(bs, num_views * n_patches, d)  # [b, v_target*n_patches, d]
-
-        view_chunk_size = 4
-        video_rendering_list = []
-        
-        for cur_chunk in range(0, num_views, view_chunk_size):
-            cur_view_chunk_size = min(view_chunk_size, num_views - cur_chunk)
-            
-            # Get current chunk of target pose tokens
-            start_idx, end_idx = cur_chunk * n_patches, (cur_chunk + cur_view_chunk_size) * n_patches
-            cur_target_pose_tokens = rearrange(target_pose_tokens[:, start_idx:end_idx,: ], 
-                                               "b (v_chunk p) d -> (b v_chunk) p d", 
-                                               v_chunk=cur_view_chunk_size, p=n_patches)
-
-            cur_repeated_latent_tokens = repeat(
-                latent_tokens,
-                'b nl d -> (b v_chunk) nl d', 
-                v_chunk=cur_view_chunk_size
-                )
-
-            decoder_input_tokens = torch.cat((cur_target_pose_tokens, cur_repeated_latent_tokens), dim=1)
-            decoder_input_tokens = self.transformer_input_layernorm_decoder(decoder_input_tokens)
-
-            transformer_output_tokens = self.pass_layers(
-                self.transformer_decoder, 
-                decoder_input_tokens, 
-                gradient_checkpoint=False
-            )
-
-            target_image_tokens, _ = transformer_output_tokens.split(
-                [n_patches, self.config.model.transformer.n_latent_vectors], dim=1
-            )
-
-            # Decode to images
-            height, width = target.image_h_w
-            patch_size = self.config.model.target_pose_tokenizer.patch_size
-            
-            video_rendering = self.image_token_decoder(target_image_tokens)
-            video_rendering = rearrange(
-                video_rendering, "(b v) (h w) (p1 p2 c) -> b v c (h p1) (w p2)",
-                v=cur_view_chunk_size,
-                h=height // patch_size, 
-                w=width // patch_size, 
-                p1=patch_size, 
-                p2=patch_size, 
-                c=3
-            ).cpu()
-
-            video_rendering_list.append(video_rendering)
-
-        # Combine all chunks
-        video_rendering = torch.cat(video_rendering_list, dim=1)
-        data_batch.video_rendering = video_rendering
+        height, width = target.image_h_w
+        video_rendering, _, _ = self._decode_target_views_per_view(
+            latent_tokens=latent_tokens,
+            target_pose_cond=target_pose_cond,
+            height=height,
+            width=width,
+            gradient_checkpoint=False,
+            checkpoint_every=1,
+        )
+        data_batch.video_rendering = video_rendering.cpu()
 
         return data_batch
 
@@ -466,5 +550,3 @@ class Images2LatentScene(nn.Module):
         
         self.load_state_dict(checkpoint["model"], strict=False)
         return 0
-
-

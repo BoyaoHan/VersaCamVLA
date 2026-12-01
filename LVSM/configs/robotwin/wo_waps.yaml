@@ -1,0 +1,6 @@
+base_config: all.yaml
+experiment: wo_waps
+training:
+  waps: false
+inference:
+  num_input_views: 2
