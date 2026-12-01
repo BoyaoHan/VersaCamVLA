@@ -9,7 +9,6 @@ parent_dir = os.path.dirname(current_file_path)
 
 sys.path.append(os.path.join(parent_dir, "../../tools"))
 import numpy as np
-import pdb
 import json
 import torch
 import traceback
@@ -31,7 +30,6 @@ parent_dir = os.path.dirname(current_file_path)
 
 sys.path.append(os.path.join(parent_dir, "../../tools"))
 import numpy as np
-import pdb
 import json
 import torch
 import sapien.core as sapien

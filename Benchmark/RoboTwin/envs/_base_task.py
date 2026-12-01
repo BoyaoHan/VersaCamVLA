@@ -6,7 +6,6 @@ from sapien.utils.viewer import Viewer
 import numpy as np
 import cv2
 import gymnasium as gym
-import pdb
 import toppra as ta
 import json
 import transforms3d as t3d
@@ -145,7 +144,7 @@ class Base_Task(gym.Env):
                 try:
                     data = yaml.safe_load(f)
                     self.step_lim = data[self.task_name]
-                except:
+                except (KeyError, TypeError):
                     print(f"{self.task_name} not in step limit file, set to 1000")
                     self.step_lim = 1000
 
@@ -327,6 +326,7 @@ class Base_Task(gym.Env):
     def get_cluttered_table(self, cluttered_numbers=10, xlim=[-0.59, 0.59], ylim=[-0.34, 0.34], zlim=[0.741]):
         self.record_cluttered_objects = []  # record cluttered objects
 
+        xlim, ylim = list(xlim), list(ylim)
         xlim[0] += self.table_xy_bias[0]
         xlim[1] += self.table_xy_bias[0]
         ylim[0] += self.table_xy_bias[1]
@@ -1040,7 +1040,6 @@ class Base_Task(gym.Env):
     def get_scene_contact(self):
         contacts = self.scene.get_contacts()
         for contact in contacts:
-            pdb.set_trace()
             print(dir(contact))
             print(contact.bodies[0].entity.name, contact.bodies[1].entity.name)
 

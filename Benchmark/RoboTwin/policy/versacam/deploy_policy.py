@@ -3,9 +3,9 @@
 import time
 
 import numpy as np
-import websockets.sync.client
 from openpi_client import msgpack_numpy
 from openpi_client import websocket_client_policy
+import websockets.sync.client
 
 # RoboTwin observation key -> training camera name (openpi.shared.scene.CAMERAS).
 CAMERA_NAMES = {

@@ -17,7 +17,6 @@ import yaml
 from datetime import datetime
 import importlib
 import argparse
-import pdb
 
 from generate_episode_instructions import *
 
@@ -258,7 +257,7 @@ def main(usr_args):
     def get_embodiment_file(embodiment_type):
         robot_file = _embodiment_types[embodiment_type]["file_path"]
         if robot_file is None:
-            raise "No embodiment files"
+            raise ValueError("No embodiment files")
         return robot_file
 
     with open(CONFIGS_PATH + "_camera_config.yml", "r", encoding="utf-8") as f:
@@ -278,7 +277,7 @@ def main(usr_args):
         args["embodiment_dis"] = embodiment_type[2]
         args["dual_arm_embodied"] = False
     else:
-        raise "embodiment items should be 1 or 3"
+        raise ValueError("embodiment items should be 1 or 3")
 
     args["left_embodiment_config"] = get_embodiment_config(args["left_robot_file"])
     args["right_embodiment_config"] = get_embodiment_config(args["right_robot_file"])

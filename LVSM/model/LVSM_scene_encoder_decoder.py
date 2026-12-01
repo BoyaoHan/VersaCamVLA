@@ -543,7 +543,7 @@ class Images2LatentScene(nn.Module):
             ckpt_paths = [load_path]
         try:
             checkpoint = torch.load(ckpt_paths[-1], map_location="cpu", weights_only=True)
-        except:
+        except Exception:
             traceback.print_exc()
             print(f"Failed to load {ckpt_paths[-1]}")
             return None

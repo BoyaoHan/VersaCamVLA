@@ -6,9 +6,11 @@ Run on the filesystem the eval writes to (flock must work there):  python script
 import multiprocessing as mp
 import random
 import sys
+import tempfile
 import time
 
-from seed_pool import SeedPool, summarize
+from seed_pool import SeedPool
+from seed_pool import summarize
 
 ST_SEED, TEST_NUM, WORKERS = 100000, 40, 8
 
@@ -30,7 +32,7 @@ def worker(run_dir):
 
 
 if __name__ == "__main__":
-    run_dir = sys.argv[1]
+    run_dir = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp()  # pass an NFS dir to test its locks
     procs = [mp.Process(target=worker, args=(run_dir,)) for _ in range(WORKERS)]
     for p in procs:
         p.start()

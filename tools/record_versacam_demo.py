@@ -1,4 +1,4 @@
-"""Record one closed-loop RoboTwin trial with 3–6 input cameras and task-specific spherical paths."""
+"""Record one closed-loop RoboTwin trial with 3-6 input cameras and task-specific spherical paths."""
 
 from __future__ import annotations
 
@@ -17,12 +17,12 @@ os.chdir(ROOT)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "description/utils"))
 
-import numpy as np
-import yaml
-
-from generate_episode_instructions import generate_episode_descriptions
-from versacam_demo_policy import FourCameraPolicy, camera_names
-from versacam_demo_video import DemoRecorder
+from generate_episode_instructions import generate_episode_descriptions  # noqa: E402
+import numpy as np  # noqa: E402
+from versacam_demo_policy import FourCameraPolicy  # noqa: E402
+from versacam_demo_policy import camera_names  # noqa: E402
+from versacam_demo_video import DemoRecorder  # noqa: E402
+import yaml  # noqa: E402
 
 
 def environment_config(task: str) -> dict:

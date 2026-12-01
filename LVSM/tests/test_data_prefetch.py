@@ -2,7 +2,6 @@ import unittest
 
 import torch
 from torch.utils.data import DataLoader
-
 from utils.training_utils import iter_device_batches
 
 

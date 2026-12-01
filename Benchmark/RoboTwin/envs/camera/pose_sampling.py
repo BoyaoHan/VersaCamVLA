@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 
-
 AGENT_AZIMUTH_OFFSET_RANGES_DEG = {
     1: ((-30.0, 30.0),),
     2: ((-60.0, -30.0), (30.0, 60.0)),
@@ -26,10 +25,7 @@ def _sample_truncated_normal(
         value = float(rng.normal(mean, std))
         if low <= value <= high:
             return value
-    raise RuntimeError(
-        f"Failed to sample N({mean}, {std}) in [{low}, {high}] "
-        f"after {max_attempts} attempts"
-    )
+    raise RuntimeError(f"Failed to sample N({mean}, {std}) in [{low}, {high}] after {max_attempts} attempts")
 
 
 def sample_agent_camera_pose(
@@ -52,8 +48,7 @@ def sample_agent_camera_pose(
     """
     if level not in AGENT_AZIMUTH_OFFSET_RANGES_DEG:
         raise ValueError(
-            f"agent camera pose level must be one of "
-            f"{sorted(AGENT_AZIMUTH_OFFSET_RANGES_DEG)}, got {level}"
+            f"agent camera pose level must be one of {sorted(AGENT_AZIMUTH_OFFSET_RANGES_DEG)}, got {level}"
         )
 
     nominal_position = np.asarray(nominal_position, dtype=np.float64)

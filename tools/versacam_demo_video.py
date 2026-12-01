@@ -10,7 +10,6 @@ from pathlib import Path
 import subprocess
 
 import numpy as np
-
 from versacam_demo_policy import camera_names
 
 CAMERA_COLOR = (139, 0, 0)  # RGB #8B0000; frames are encoded as rgb24.

@@ -1,13 +1,14 @@
+from pathlib import Path
 import sys
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
+from data.dataset_robotwin import STATIC_CAMERAS
+from data.dataset_robotwin import WRIST_CAMERAS
+from data.dataset_robotwin import RoboTwinV2Lerobot
+from setup import init_config
 import torch
 from torch.utils.data import default_collate
-
-from data.dataset_robotwin import RoboTwinV2Lerobot, STATIC_CAMERAS, WRIST_CAMERAS
-from setup import init_config
 from utils.data_utils import ProcessData
 
 

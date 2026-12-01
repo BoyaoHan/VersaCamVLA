@@ -11,8 +11,8 @@ import sys
 import time
 
 import numpy as np
-import websockets.sync.client
 from openpi_client import msgpack_numpy
+import websockets.sync.client
 
 FRAME0 = Path(__file__).with_name("frame0.json")  # state and calibration of training episode 0, frame 0
 CAMERAS = [

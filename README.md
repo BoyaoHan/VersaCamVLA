@@ -124,6 +124,15 @@ Set `CONFIG_NAME=pi05_robotwin_baseline` for the π0.5 baseline. Configs, assets
 
 ## Evaluation
 
+Before the first evaluation on a new machine, check that the simulator cameras match the training data. The script
+compares the poses and intrinsics of all eight cameras and the robot state of the first evaluation episode with training
+frame 0, without a policy server, and prints `CAMERA CHECK PASS` or `FAIL`:
+
+```bash
+cd Benchmark/RoboTwin
+python policy/versacam/check_cameras.py stack_blocks_three
+```
+
 `eval_parallel.sh` starts one policy server per GPU and runs several rollout workers per GPU. Tasks are taken from a
 shared queue. The workers of a task split its seeds, so every task is scored on the same expert-validated seeds as a
 sequential run. Run it from `Benchmark/RoboTwin` with the RoboTwin environment active:

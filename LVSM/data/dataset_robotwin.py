@@ -2,12 +2,11 @@
 
 import random
 
+from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn.functional as F
-from lerobot.common.datasets.lerobot_dataset import LeRobotDataset
-from PIL import Image
-
 
 STATIC_CAMERAS = (
     "head_camera",
@@ -37,7 +36,7 @@ class RoboTwinV2Lerobot(LeRobotDataset):
     ):
         training = config.training if config is not None else {}
         if root is None:
-            root = training.get("dataset_root", "/data/share-folder/openpi/data/RoboTwin/aloha_demo_clean_edge/")
+            root = training.get("dataset_root", "../datasets/RoboTwin")
         if episodes is None:
             episodes = training.get("episodes")
         super().__init__(

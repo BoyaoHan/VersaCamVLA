@@ -9,10 +9,10 @@ from pathlib import Path
 import sys
 
 sys.path[:0] = ["./script", "./policy", "./", "./description/utils"]
-import numpy as np
+import eval_policy as ep  # noqa: E402
+import numpy as np  # noqa: E402
 
-import eval_policy as ep
-from versacam.deploy_policy import encode_obs
+from versacam.deploy_policy import encode_obs  # noqa: E402
 
 FRAME0 = Path(__file__).with_name("frame0.json")  # state and calibration of training episode 0, frame 0
 

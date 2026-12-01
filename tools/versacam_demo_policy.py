@@ -2,7 +2,6 @@
 
 import numpy as np
 
-
 CAMERA_FIELDS = (
     ("head_camera", "anchor_image"),
     ("left_camera", "left_wrist_camera_image"),

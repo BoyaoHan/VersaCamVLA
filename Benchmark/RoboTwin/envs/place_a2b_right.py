@@ -82,7 +82,7 @@ class place_a2b_right(Base_Task):
                 break
 
         if try_num > try_lim:
-            raise "Actor create limit!"
+            raise RuntimeError("Actor create limit!")
 
         self.selected_modelname_A = np.random.choice(object_list_np)
         available_model_ids = get_available_model_ids(self.selected_modelname_A)

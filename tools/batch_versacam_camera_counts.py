@@ -21,7 +21,11 @@ import tempfile
 import threading
 import time
 
-from batch_versacam_demo import ATTEMPT_RE, EXPORT_FILES, atomic_json, inspect_attempt, read_json
+from batch_versacam_demo import ATTEMPT_RE
+from batch_versacam_demo import EXPORT_FILES
+from batch_versacam_demo import atomic_json
+from batch_versacam_demo import inspect_attempt
+from batch_versacam_demo import read_json
 
 START_SEEDS = {
     "open_laptop": 100000,

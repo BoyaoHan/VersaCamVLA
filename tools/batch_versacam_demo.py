@@ -23,10 +23,22 @@ import tempfile
 import threading
 import time
 
-TASKS = """stack_blocks_three stack_bowls_three blocks_ranking_rgb blocks_ranking_size
-open_microwave open_laptop place_burger_fries place_empty_cup
-place_object_basket move_stapler_pad pick_diverse_bottles place_a2b_left
-place_a2b_right place_dual_shoes""".split()
+TASKS = [
+    "stack_blocks_three",
+    "stack_bowls_three",
+    "blocks_ranking_rgb",
+    "blocks_ranking_size",
+    "open_microwave",
+    "open_laptop",
+    "place_burger_fries",
+    "place_empty_cup",
+    "place_object_basket",
+    "move_stapler_pad",
+    "pick_diverse_bottles",
+    "place_a2b_left",
+    "place_a2b_right",
+    "place_dual_shoes",
+]
 ATTEMPT_RE = re.compile(r"attempt_(\d+)_seed_(\d+)$")
 EXPORT_FILES = ("composite.mp4", "observer.mp4", "preview.png", "run.json", "summary.json")
 

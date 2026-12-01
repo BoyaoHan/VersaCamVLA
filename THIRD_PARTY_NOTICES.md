@@ -10,8 +10,8 @@ or changes are released under the license of the directory that contains them, u
 | `Benchmark/RoboTwin/` | [RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin) | `ea8b211` | MIT ([Benchmark/RoboTwin/LICENSE](Benchmark/RoboTwin/LICENSE)) |
 | Repository root, `tools/` | VersaCamVLA | | Apache-2.0 ([LICENSE](LICENSE)) |
 
-The Git history imports each upstream tree unmodified in its own commit, followed by one commit with the VersaCamVLA
-changes to that directory. Comparing the two commits shows every change made to the upstream project.
+The Git history imports each upstream tree unmodified in its own commit, followed by the VersaCamVLA changes.
+`git diff <import commit> HEAD -- <directory>` shows every change made to an upstream project.
 
 ## LVSM-derived code in `openpi/`
 

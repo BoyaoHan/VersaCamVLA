@@ -7,11 +7,11 @@ evaluate exactly those seeds; a valid seed found after test_num smaller valid se
 Once every worker of the run has exited cleanly:  python script/seed_pool.py RUN_DIR
 """
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 import sys
-from contextlib import contextmanager
 
 
 class SeedPool:

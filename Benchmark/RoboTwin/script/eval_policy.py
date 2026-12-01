@@ -17,7 +17,6 @@ import yaml
 from datetime import datetime
 import importlib
 import argparse
-import pdb
 
 from generate_episode_instructions import *
 from seed_pool import SeedPool
@@ -31,8 +30,8 @@ def class_decorator(task_name):
     try:
         env_class = getattr(envs_module, task_name)
         env_instance = env_class()
-    except:
-        raise SystemExit("No Task")
+    except AttributeError:
+        raise SystemExit(f"No task named {task_name}") from None
     return env_instance
 
 
@@ -94,7 +93,7 @@ def main(usr_args):
     def get_embodiment_file(embodiment_type):
         robot_file = _embodiment_types[embodiment_type]["file_path"]
         if robot_file is None:
-            raise "No embodiment files"
+            raise ValueError("No embodiment files")
         return robot_file
 
     with open(CONFIGS_PATH + "_camera_config.yml", "r", encoding="utf-8") as f:
@@ -114,7 +113,7 @@ def main(usr_args):
         args["embodiment_dis"] = embodiment_type[2]
         args["dual_arm_embodied"] = False
     else:
-        raise "embodiment items should be 1 or 3"
+        raise ValueError("embodiment items should be 1 or 3")
 
     args["left_embodiment_config"] = get_embodiment_config(args["left_robot_file"])
     args["right_embodiment_config"] = get_embodiment_config(args["right_robot_file"])
@@ -365,7 +364,7 @@ def parse_args_and_config():
             value = pairs[i + 1]
             try:
                 value = eval(value)
-            except:
+            except Exception:  # not a Python literal: keep the string
                 pass
             override_dict[key] = value
         return override_dict

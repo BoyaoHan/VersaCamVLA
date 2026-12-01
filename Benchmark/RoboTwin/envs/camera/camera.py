@@ -1,6 +1,5 @@
 import sapien.core as sapien
 import numpy as np
-import pdb
 from PIL import Image, ImageColor
 import open3d as o3d
 import json
@@ -34,7 +33,7 @@ try:
 
         return sampled_points, indices
 
-except:
+except ImportError:
     print("missing pytorch3d")
 
     def fps(points, num_points=1024, use_cuda=True):
@@ -621,7 +620,7 @@ class Camera:
             points_color_np = points_color.cpu().numpy()
 
             if point_num > 0:
-                # points_world_np,index = fps(points_world_np,point_num)
+                points_world_np, index = fps(points_world_np, point_num)
                 index = index.detach().cpu().numpy()[0]
                 points_color_np = points_color_np[index, :]
 

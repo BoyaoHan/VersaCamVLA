@@ -166,7 +166,7 @@ def auto_resume_job(
     try:
         ckpt_path = all_ckpt_paths[-1]
         checkpoint = torch.load(ckpt_path, map_location="cpu")
-    except:
+    except Exception:
         traceback.print_exc()
         print_rank0(f"Failed to load {ckpt_path}, we will start from scratch")
         return optimizer, lr_scheduler, forward_pass_step, param_update_step
@@ -186,7 +186,7 @@ def auto_resume_job(
             forward_pass_step = checkpoint["fwdbwd_pass_step"]
             param_update_step = checkpoint["param_update_step"]
             print_rank0(f"Resumed optimizer and lr_scheduler from {ckpt_path}")
-        except:
+        except Exception:
             traceback.print_exc()
             print_rank0(f"Failed to load optimizer and lr_scheduler from {ckpt_path}")
     
